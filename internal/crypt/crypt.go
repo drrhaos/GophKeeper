@@ -5,92 +5,138 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
 
 	"gophkeeper/pkg/proto"
+
+	"golang.org/x/crypto/argon2"
 )
 
-// EncField шифрует данные
-func EncField(dec *proto.FieldKeep, secretKey string) (enc *proto.FieldKeep) {
-	enc = &proto.FieldKeep{
-		Name:       Encrypt(dec.Name, secretKey),
-		Login:      Encrypt(dec.Login, secretKey),
-		Password:   Encrypt(dec.Password, secretKey),
-		Data:       Encrypt(dec.Data, secretKey),
-		CardNumber: Encrypt(dec.CardNumber, secretKey),
-		CardCVC:    Encrypt(dec.CardCVC, secretKey),
-		CardDate:   Encrypt(dec.CardDate, secretKey),
-		CardOwner:  Encrypt(dec.CardOwner, secretKey),
-		FileName:   Encrypt(dec.FileName, secretKey),
+const (
+	// prefixV2 обозначает версию формата шифрования.
+	prefixV2 = "v2:"
+
+	keySize       = 32
+	argonTime     = 3
+	argonMemory   = 64 * 1024 // КиБ
+	argonParallel = 4
+)
+
+var (
+	ErrEmptySecret = errors.New("encryption secret is empty")                        // ErrEmptySecret не задан ключ шифрования.
+	ErrDecrypt     = errors.New("unable to decrypt: wrong secret or corrupted data") // ErrDecrypt данные не удалось расшифровать.
+)
+
+// Cipher шифрует и расшифровывает данные пользователя.
+type Cipher struct {
+	key  []byte
+	aead cipher.AEAD
+}
+
+// NewCipher выводит ключ из секрета. Соль зависит от логина, поэтому на всех
+// устройствах пользователя получается одинаковый ключ.
+func NewCipher(secret string, login string) (*Cipher, error) {
+	if secret == "" {
+		return nil, ErrEmptySecret
 	}
-	return enc
+
+	salt := sha256.Sum256([]byte("gophkeeper:v2:" + login))
+	key := argon2.IDKey([]byte(secret), salt[:], argonTime, argonMemory, argonParallel, keySize)
+	aead, err := newGCM(key)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Cipher{key: key, aead: aead}, nil
+}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// fieldPairs сопоставляет шифруемые поля двух записей.
+func fieldPairs(dst, src *proto.FieldKeep) map[*string]string {
+	return map[*string]string{
+		&dst.Name:       src.GetName(),
+		&dst.Login:      src.GetLogin(),
+		&dst.Password:   src.GetPassword(),
+		&dst.Data:       src.GetData(),
+		&dst.CardNumber: src.GetCardNumber(),
+		&dst.CardCVC:    src.GetCardCVC(),
+		&dst.CardDate:   src.GetCardDate(),
+		&dst.CardOwner:  src.GetCardOwner(),
+		&dst.FileName:   src.GetFileName(),
+	}
+}
+
+// EncField шифрует данные
+func (c *Cipher) EncField(dec *proto.FieldKeep) (*proto.FieldKeep, error) {
+	enc := &proto.FieldKeep{}
+	for dst, value := range fieldPairs(enc, dec) {
+		res, err := c.Encrypt(value)
+		if err != nil {
+			return nil, err
+		}
+		*dst = res
+	}
+	return enc, nil
 }
 
 // DecField расшифровывает данные
-func DecField(enc *proto.FieldKeep, secretKey string) (dec *proto.FieldKeep) {
-	dec = &proto.FieldKeep{
-		Name:       Decrypt(enc.Name, secretKey),
-		Login:      Decrypt(enc.Login, secretKey),
-		Password:   Decrypt(enc.Password, secretKey),
-		Data:       Decrypt(enc.Data, secretKey),
-		CardNumber: Decrypt(enc.CardNumber, secretKey),
-		CardCVC:    Decrypt(enc.CardCVC, secretKey),
-		CardDate:   Decrypt(enc.CardDate, secretKey),
-		CardOwner:  Decrypt(enc.CardOwner, secretKey),
-		FileName:   Decrypt(enc.FileName, secretKey),
+func (c *Cipher) DecField(enc *proto.FieldKeep) (*proto.FieldKeep, error) {
+	dec := &proto.FieldKeep{}
+	for dst, value := range fieldPairs(dec, enc) {
+		res, err := c.Decrypt(value)
+		if err != nil {
+			return nil, err
+		}
+		*dst = res
 	}
-
-	return dec
+	return dec, nil
 }
 
-// Encrypt шифрование сообщения открытым ключом
-func Encrypt(plaintext string, secretKey string) string {
-	aes, err := aes.NewCipher([]byte(secretKey))
-	if err != nil {
-		return ""
+// Encrypt шифрует строку. Пустая строка остается пустой.
+func (c *Cipher) Encrypt(plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
 	}
-	gcm, err := cipher.NewGCM(aes)
-	if err != nil {
-		return ""
+	nonce := make([]byte, c.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("generate nonce: %w", err)
 	}
-	nonce := make([]byte, gcm.NonceSize())
-	_, err = rand.Read(nonce)
-	if err != nil {
-		return ""
-	}
-	ciphertext := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	ciphertext := c.aead.Seal(nonce, nonce, []byte(plaintext), nil)
 
-	return base64.StdEncoding.EncodeToString(ciphertext)
+	return prefixV2 + base64.StdEncoding.EncodeToString(ciphertext), nil
 }
 
-// Decrypt дешифрование сообщения закрытым ключом
-func Decrypt(data string, secretKey string) string {
-	ciphertext, err := base64.StdEncoding.DecodeString(data)
-	if len(ciphertext) == 0 {
-		return ""
+// Decrypt расшифровывает строку, созданную Encrypt.
+func (c *Cipher) Decrypt(data string) (string, error) {
+	if data == "" {
+		return "", nil
 	}
+
+	encoded, ok := strings.CutPrefix(data, prefixV2)
+	if !ok {
+		return "", ErrDecrypt
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(ciphertext) < c.aead.NonceSize() {
+		return "", ErrDecrypt
+	}
+	nonce, ciphertext := ciphertext[:c.aead.NonceSize()], ciphertext[c.aead.NonceSize():]
+
+	plaintext, err := c.aead.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
-		return ""
+		return "", ErrDecrypt
 	}
 
-	aes, err := aes.NewCipher([]byte(secretKey))
-	if err != nil {
-		return ""
-	}
-
-	gcm, err := cipher.NewGCM(aes)
-	if err != nil {
-		return ""
-	}
-
-	nonceSize := gcm.NonceSize()
-
-	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
-
-	plaintext, err := gcm.Open(nil, []byte(nonce), ciphertext, nil)
-	if err != nil {
-		return ""
-	}
-
-	return string(plaintext)
+	return string(plaintext), nil
 }

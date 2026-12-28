@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gophkeeper/internal/logger"
@@ -18,8 +19,8 @@ import (
 
 	"gophkeeper/pkg/proto"
 
-	"github.com/dgrijalva/jwt-go"
-	"github.com/go-chi/jwtauth"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -28,13 +29,20 @@ import (
 
 // UserClaims JWT структура
 type UserClaims struct {
-	jwt.StandardClaims
+	jwt.RegisteredClaims
 	Username string
 }
 
 var (
 	ErrNotValidToken = errors.New("token not valid") // ErrNotValidToken токен не прошел проверку.
 	ErrNotValidData  = errors.New("data not valid")  // ErrNotValidData не верный формат данных.
+	ErrFileNotFound  = errors.New("file not found")  // ErrFileNotFound файл не загружен.
+)
+
+const (
+	registerTokenTTL = 5 * time.Minute
+	loginTokenTTL    = 3 * time.Hour
+	fileChunkSize    = 64 * 1024
 )
 
 // Run запускает сервер
@@ -89,25 +97,15 @@ func (ms *GophKeeperServer) Register(ctx context.Context, in *proto.RegisterRequ
 	defer cancel()
 
 	if in.Login == "" || in.Password == "" {
-		return &response, nil
+		return &response, ErrNotValidData
 	}
 
 	err := ms.Storage.UserRegister(ctx, in.Login, in.Password)
-	if errors.Is(err, store.ErrLoginDuplicate) {
-		return &response, err
-	} else if err != nil && !errors.Is(err, store.ErrLoginDuplicate) {
+	if err != nil {
 		return &response, err
 	}
 
-	claims := jwt.MapClaims{
-		"username": in.Login,
-	}
-
-	jwtauth.SetExpiry(claims, time.Now().Add(time.Minute*5))
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-
-	response.Token, err = token.SignedString([]byte(ms.Cfg.SecretKey))
+	response.Token, err = ms.newToken(in.GetLogin(), registerTokenTTL)
 	if err != nil {
 		logger.Log.Warn("Ошибка создания токена:", zap.Error(err))
 		return &response, err
@@ -128,26 +126,15 @@ func (ms *GophKeeperServer) Login(ctx context.Context, in *proto.LoginRequest) (
 	defer cancel()
 
 	if in.Login == "" || in.Password == "" {
-		return &response, nil
+		return &response, ErrNotValidData
 	}
 
 	err := ms.Storage.UserLogin(ctx, in.Login, in.Password)
-
-	if errors.Is(err, store.ErrAuthentication) {
-		return &response, err
-	} else if err != nil && !errors.Is(err, store.ErrLoginDuplicate) {
+	if err != nil {
 		return &response, err
 	}
 
-	claims := &UserClaims{
-		Username: in.GetLogin(),
-		StandardClaims: jwt.StandardClaims{
-			ExpiresAt: time.Now().Add(time.Hour * 3).Unix(),
-		},
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	response.Token, err = token.SignedString([]byte(ms.Cfg.SecretKey))
+	response.Token, err = ms.newToken(in.GetLogin(), loginTokenTTL)
 	if err != nil {
 		logger.Log.Warn("Ошибка создания токена:", zap.Error(err))
 		return &response, err
@@ -184,10 +171,17 @@ func (ms *GophKeeperServer) EditField(ctx context.Context, in *proto.EditFieldKe
 	if err != nil {
 		return &response, err
 	}
+	if in.GetData() == nil {
+		return &response, ErrNotValidData
+	}
 	var ok bool
 	response.Data, ok = ms.Storage.EditField(ctx, claims.Username, in.GetUuid(), in.GetData())
 	if !ok {
 		return &response, ErrNotValidData
+	}
+	// Пустое имя файла означает, что файл откреплен от записи.
+	if in.GetData().GetFileName() == "" {
+		ms.removeFile(in.GetUuid())
 	}
 	logger.Log.Info("Данные изменены")
 
@@ -207,6 +201,7 @@ func (ms *GophKeeperServer) DelField(ctx context.Context, in *proto.DeleteFieldK
 		return &response, ErrNotValidData
 	}
 	response.Uuid = uuid
+	ms.removeFile(uuid)
 	logger.Log.Info("Запись удалена")
 
 	return &response, nil
@@ -230,24 +225,33 @@ func (ms *GophKeeperServer) ListFields(ctx context.Context, _ *proto.ListFieldsK
 	return response, nil
 }
 
+func (ms *GophKeeperServer) newToken(login string, ttl time.Duration) (string, error) {
+	claims := &UserClaims{
+		Username: login,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
+		},
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(ms.Cfg.SecretKey))
+}
+
 func (ms *GophKeeperServer) checkToken(ctx context.Context) (*UserClaims, error) {
 	var token string
 	md, ok := metadata.FromIncomingContext(ctx)
 	if ok {
 		values := md.Get("Authorization")
 		if len(values) > 0 {
-			token = values[0]
+			token = strings.TrimPrefix(values[0], "Bearer ")
 		}
 	}
 
 	claims := &UserClaims{}
 	parsedToken, err := jwt.ParseWithClaims(token, claims,
-		func(t *jwt.Token) (interface{}, error) {
-			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-			}
+		func(_ *jwt.Token) (interface{}, error) {
 			return []byte(ms.Cfg.SecretKey), nil
-		})
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired())
 
 	if err != nil || !parsedToken.Valid {
 		logger.Log.Warn("Недействительный JWT-токен")
@@ -256,90 +260,119 @@ func (ms *GophKeeperServer) checkToken(ctx context.Context) (*UserClaims, error)
 	return claims, nil
 }
 
-// Upload загрузка файла на сервер
+// isFileID проверяет, что идентификатор является UUID в каноничной форме
+// и его можно использовать как имя файла.
+func isFileID(id string) bool {
+	parsed, err := uuid.Parse(id)
+	return err == nil && parsed.String() == id
+}
+
+func (ms *GophKeeperServer) removeFile(id string) {
+	if !isFileID(id) {
+		return
+	}
+	err := os.Remove(filepath.Join(ms.Cfg.WorkPath, id))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		logger.Log.Warn("Не удалось удалить файл", zap.Error(err))
+	}
+}
+
+// checkFileAccess проверяет, что запись с файлом принадлежит пользователю.
+func (ms *GophKeeperServer) checkFileAccess(ctx context.Context, user string, id string) error {
+	if !isFileID(id) || !ms.Storage.HasField(ctx, user, id) {
+		return ErrNotValidData
+	}
+	return nil
+}
+
+// Upload загрузка файла на сервер. UUID записи передается в первом сообщении.
 func (ms *GophKeeperServer) Upload(stream proto.GophKeeper_UploadServer) error {
-	_, err := ms.checkToken(stream.Context())
+	claims, err := ms.checkToken(stream.Context())
 	if err != nil {
 		return err
 	}
 
+	req, err := stream.Recv()
+	if errors.Is(err, io.EOF) {
+		return ErrNotValidData
+	}
+	if err != nil {
+		return err
+	}
+	id := req.GetUuid()
+	if err := ms.checkFileAccess(stream.Context(), claims.Username, id); err != nil {
+		return err
+	}
+
 	file := NewFile()
-	var fileSize uint32
-	fileSize = 0
+	if err := file.SetFile(id, ms.Cfg.WorkPath); err != nil {
+		return err
+	}
 	defer func() {
 		if err := file.Close(); err != nil {
 			logger.Log.Warn("Ошибка при закрытии файла", zap.Error(err))
 		}
 	}()
+
+	var fileSize uint32
 	for {
-		req, err := stream.Recv()
-		if file.FilePath == "" {
-			errSetFile := file.SetFile(req.GetFileName(), ms.Cfg.WorkPath)
-			if errSetFile != nil {
-				return errSetFile
-			}
+		chunk := req.GetChunk()
+		fileSize += uint32(len(chunk))
+		if err := file.Write(chunk); err != nil {
+			return err
 		}
-		if err == io.EOF {
+
+		req, err = stream.Recv()
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		chunk := req.GetChunk()
-		fileSize += uint32(len(chunk))
-		// g.l.Debug("received a chunk with size: %d", fileSize)
-		if err := file.Write(chunk); err != nil {
-			return err
-		}
 	}
-	fileName := filepath.Base(file.FilePath)
-	logger.Log.Info(fmt.Sprintf("saved file: %s, size: %d", fileName, fileSize))
-	return stream.SendAndClose(&proto.FileUploadResponse{FileName: fileName, Size: fileSize})
+	if err := file.Commit(); err != nil {
+		return err
+	}
+
+	logger.Log.Info(fmt.Sprintf("saved file: %s, size: %d", id, fileSize))
+	return stream.SendAndClose(&proto.FileUploadResponse{FileName: id, Size: fileSize})
 }
 
 // Download выгрузка файла с сервера.
 func (ms *GophKeeperServer) Download(req *proto.FileDownRequest, stream proto.GophKeeper_DownloadServer) error {
-	_, err := ms.checkToken(stream.Context())
+	claims, err := ms.checkToken(stream.Context())
 	if err != nil {
 		return err
 	}
 
-	fileName := req.GetFileName()
-	uuid := req.GetUuid()
-	path := filepath.Join(ms.Cfg.WorkPath, uuid)
-
-	fileInfo, err := os.Stat(path)
-	if err != nil {
+	id := req.GetUuid()
+	if err := ms.checkFileAccess(stream.Context(), claims.Username, id); err != nil {
 		return err
 	}
-	fileSize := fileInfo.Size()
 
-	f, err := os.Open(path)
+	f, err := os.Open(filepath.Join(ms.Cfg.WorkPath, id))
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrFileNotFound
+	}
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	var totalBytesStreamed int64
-
-	for totalBytesStreamed < fileSize {
-		shard := make([]byte, 1024)
-		bytesRead, err := f.Read(shard)
-		if err == io.EOF {
-			logger.Log.Info(fmt.Sprintf("return file: %s, size: %d", fileName, fileSize))
-			break
+	buf := make([]byte, fileChunkSize)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			if err := stream.Send(&proto.FileDownResponse{Chunk: buf[:n]}); err != nil {
+				return err
+			}
 		}
-
+		if errors.Is(err, io.EOF) {
+			logger.Log.Info(fmt.Sprintf("return file: %s", id))
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-
-		if err := stream.Send(&proto.FileDownResponse{
-			Chunk: shard,
-		}); err != nil {
-			return err
-		}
-		totalBytesStreamed += int64(bytesRead)
 	}
-	return nil
 }

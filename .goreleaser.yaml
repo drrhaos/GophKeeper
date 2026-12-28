@@ -1,0 +1,58 @@
+version: 2
+
+project_name: gophkeeper
+
+builds:
+  - id: client
+    main: ./cmd/client
+    binary: gophkeeper-client
+    env: &env
+      - CGO_ENABLED=0
+    goos: &goos [linux, darwin, windows]
+    goarch: &goarch [amd64, arm64]
+    flags: &flags
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w -X main.buildVersion={{ .Version }} -X main.buildDate={{ .CommitDate }}
+
+  - id: server
+    main: ./cmd/server
+    binary: gophkeeper-server
+    env: *env
+    goos: *goos
+    goarch: *goarch
+    flags: *flags
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w
+
+archives:
+  - id: client
+    ids: [client]
+    name_template: "gophkeeper-client_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides: &windows
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+
+  - id: server
+    ids: [server]
+    name_template: "gophkeeper-server_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides: *windows
+    files:
+      - README.md
+      - swagger-ui/*
+      - tools/gen_certs.sh
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+
+release:
+  prerelease: auto

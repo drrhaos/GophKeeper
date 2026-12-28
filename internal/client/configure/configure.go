@@ -4,8 +4,6 @@ package configure
 import (
 	"flag"
 	"net/url"
-	"os"
-	"path/filepath"
 
 	"gophkeeper/internal/logger"
 
@@ -15,27 +13,15 @@ import (
 
 // Config хранит текущую конфигурацию сервиса.
 type Config struct {
-	Address    string `env:"ADDRESS" json:"address,omitempty"`         // адрес сервера grpc
-	Secret     string `env:"SECRET" json:"secret,omitempty"`           // ключ шифрования
-	CAFile     string `env:"CA_FILE" json:"ca_file,omitempty"`         // путь до файла CA
-	StaticPath string `env:"STATIC_PATH" json:"static_path,omitempty"` // путь до рабочей дирректории
+	Address string `env:"ADDRESS" json:"address,omitempty"` // адрес сервера grpc
+	Secret  string `env:"SECRET" json:"secret,omitempty"`   // ключ шифрования
+	CAFile  string `env:"CA_FILE" json:"ca_file,omitempty"` // путь до файла CA
 }
 
-func (cfg *Config) readFlags() error {
-	dirHomeName, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	workDir := filepath.Join(dirHomeName, ".gophkeeper")
-	err = os.MkdirAll(workDir, os.ModePerm)
-	if err != nil {
-		return err
-	}
-
+func (cfg *Config) readFlags() {
 	address := flag.String("g", "127.0.0.1:8080", "Сетевой адрес grpc host:port")
-	secret := flag.String("s", "test", "Ключ шифрования")
+	secret := flag.String("s", "", "Ключ шифрования (обязательный)")
 	caFile := flag.String("c", "./ca.crt", "Путь до файла CA")
-	staticPath := flag.String("w", workDir, "Путь до рабочей дирректории ")
 	flag.Parse()
 
 	if cfg.Address == "" {
@@ -49,11 +35,6 @@ func (cfg *Config) readFlags() error {
 	if cfg.CAFile == "" {
 		cfg.CAFile = *caFile
 	}
-
-	if cfg.StaticPath == "" {
-		cfg.StaticPath = *staticPath
-	}
-	return nil
 }
 
 func (cfg *Config) readEnv() error {
@@ -75,6 +56,11 @@ func (cfg *Config) checkConfig() bool {
 		return false
 	}
 
+	if cfg.Secret == "" {
+		logger.Log.Error("не задан ключ шифрования: используйте переменную SECRET или флаг -s")
+		return false
+	}
+
 	return true
 }
 
@@ -85,10 +71,7 @@ func (cfg *Config) ReadConfig() bool {
 		return false
 	}
 
-	err = cfg.readFlags()
-	if err != nil {
-		return false
-	}
+	cfg.readFlags()
 
 	return cfg.checkConfig()
 }

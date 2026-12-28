@@ -3,69 +3,207 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"gophkeeper/internal/server/configure"
+	"gophkeeper/internal/store"
 	"gophkeeper/pkg/proto"
 
-	_ "github.com/golang-migrate/migrate/v4/database/postgres"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
+	"github.com/golang-migrate/migrate/v4"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
+	"github.com/jackc/pgx/v5"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-func TestDatabase_ListFields(t *testing.T) {
-	const (
-		usr      = "usr"
-		password = "pass"
-		dbName   = "gophkeeper"
-	)
+const (
+	testUser     = "usr"
+	testPassword = "pass"
+)
 
+// containerDSN адрес общего для пакета контейнера, %s заменяется именем базы.
+var containerDSN string
+
+func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+func runTests(m *testing.M) int {
 	ctx := context.Background()
-
-	postgresContainer, err := postgres.Run(ctx,
+	container, err := postgres.Run(ctx,
 		"docker.io/postgres:16-alpine",
-		postgres.WithDatabase(dbName),
-		postgres.WithUsername(usr),
-		postgres.WithPassword(password),
+		postgres.WithDatabase("postgres"),
+		postgres.WithUsername(testUser),
+		postgres.WithPassword(testPassword),
 		testcontainers.WithWaitStrategy(
 			wait.ForLog("database system is ready to accept connections").
 				WithOccurrence(2).
-				WithStartupTimeout(10*time.Second)),
+				WithStartupTimeout(30*time.Second)),
 	)
 	if err != nil {
-		t.Errorf("failed to start container: %s", err)
+		fmt.Printf("failed to start container: %s\n", err)
+		return 1
 	}
-
 	defer func() {
-		if err := postgresContainer.Terminate(ctx); err != nil {
-			t.Errorf("failed to terminate container: %s", err)
+		if err := container.Terminate(ctx); err != nil {
+			fmt.Printf("failed to terminate container: %s\n", err)
 		}
 	}()
 
-	host, _ := postgresContainer.Host(context.Background())
-	port, _ := postgresContainer.MappedPort(context.Background(), "5432")
-
-	dsn := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		usr,
-		password,
-		host,
-		port.Port(),
-		dbName,
-	)
-
-	err = Migrations(configure.Config{DatabaseDsn: dsn})
+	host, err := container.Host(ctx)
 	if err != nil {
-		t.Error(err)
+		fmt.Println(err)
+		return 1
+	}
+	port, err := container.MappedPort(ctx, "5432")
+	if err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	containerDSN = fmt.Sprintf("postgres://%s:%s@%s:%s/", testUser, testPassword, host, port.Port()) + "%s?sslmode=disable"
+	return m.Run()
+}
+
+// newEmptyDB создает для теста отдельную базу без миграций и возвращает ее DSN.
+func newEmptyDB(t *testing.T) string {
+	t.Helper()
+	ctx := context.Background()
+	admin, err := pgx.Connect(ctx, fmt.Sprintf(containerDSN, "postgres"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+
+	name := strings.ToLower(t.Name())
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf(containerDSN, name)
+}
+
+func newTestDB(t *testing.T) *Database {
+	t.Helper()
+	dsn := newEmptyDB(t)
+	if err := Migrations(configure.Config{DatabaseDsn: dsn}); err != nil {
+		t.Fatal(err)
 	}
 	db := NewDatabase(dsn)
+	if db == nil {
+		t.Fatal("failed to connect")
+	}
+	t.Cleanup(db.Conn.Close)
+	return db
+}
 
-	err = db.UserRegister(context.Background(), "test", "test")
+// Обновление базы версии 1 с данными не должно терять записи.
+func TestMigrations_Upgrade(t *testing.T) {
+	ctx := context.Background()
+	dsn := newEmptyDB(t)
+	source, err := iofs.New(fs, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := migrate.NewWithSourceInstance("iofs", source, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Migrate(1); err != nil {
+		t.Fatal(err)
+	}
+	db := NewDatabase(dsn)
+	defer db.Conn.Close()
+	if err := db.UserRegister(ctx, "test", "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Conn.Exec(ctx, `INSERT INTO store (user_id, uuid, login, password, data, card_number, card_cvc, card_date, card_owner, file_name, update_at)
+		SELECT id, 'old', 'l', 'p', '', '', '', '', '', '', now() FROM users`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrations(configure.Config{DatabaseDsn: dsn}); err != nil {
+		t.Fatal(err)
+	}
+	list, ok := db.ListFields(ctx, "test")
+	if !ok || list.GetData()["old"].GetPassword() != "p" {
+		t.Errorf("record lost after upgrade: %v", list)
+	}
+}
+
+func TestDatabase_Name(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	if err := db.UserRegister(ctx, "test", "test"); err != nil {
+		t.Fatal(err)
+	}
+	id, _, _ := db.AddField(ctx, "test", &proto.FieldKeep{Name: "first"})
+	list, _ := db.ListFields(ctx, "test")
+	if got := list.GetData()[id].GetName(); got != "first" {
+		t.Errorf("name after add = %q", got)
+	}
+	db.EditField(ctx, "test", id, &proto.FieldKeep{Name: "second"})
+	list, _ = db.ListFields(ctx, "test")
+	if got := list.GetData()[id].GetName(); got != "second" {
+		t.Errorf("name after edit = %q", got)
+	}
+}
+
+func TestDatabase_MissingRows(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDB(t)
+	for _, user := range []string{"owner", "other"} {
+		if err := db.UserRegister(ctx, user, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, _, _ := db.AddField(ctx, "owner", &proto.FieldKeep{})
+
+	if !db.HasField(ctx, "owner", id) || db.HasField(ctx, "other", id) || db.HasField(ctx, "owner", "missing") {
+		t.Error("HasField does not respect the owner")
+	}
+	if _, ok := db.EditField(ctx, "other", id, &proto.FieldKeep{}); ok {
+		t.Error("edited a record of another user")
+	}
+	if _, ok := db.DelField(ctx, "other", id); ok {
+		t.Error("deleted a record of another user")
+	}
+	if err := db.UserLogin(ctx, "missing", "test"); !errors.Is(err, store.ErrAuthentication) {
+		t.Errorf("unknown user: %v", err)
+	}
+}
+
+func TestDatabase_ConcurrentRegister(t *testing.T) {
+	db := newTestDB(t)
+	const attempts = 4
+	errs := make(chan error, attempts)
+	for i := 0; i < attempts; i++ {
+		go func() { errs <- db.UserRegister(context.Background(), "same", "test") }()
+	}
+	created := 0
+	for i := 0; i < attempts; i++ {
+		switch err := <-errs; {
+		case err == nil:
+			created++
+		case !errors.Is(err, store.ErrLoginDuplicate):
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if created != 1 {
+		t.Errorf("created %d users", created)
+	}
+}
+
+func TestDatabase_ListFields(t *testing.T) {
+	db := newTestDB(t)
+
+	err := db.UserRegister(context.Background(), "test", "test")
 	if err != nil {
 		t.Error(err)
 	}
@@ -117,51 +255,7 @@ func TestDatabase_ListFields(t *testing.T) {
 }
 
 func TestDatabase_UserRegister(t *testing.T) {
-	const (
-		usr      = "usr"
-		password = "pass"
-		dbName   = "gophkeeper"
-	)
-
-	ctx := context.Background()
-
-	postgresContainer, err := postgres.Run(ctx,
-		"docker.io/postgres:16-alpine",
-		postgres.WithDatabase(dbName),
-		postgres.WithUsername(usr),
-		postgres.WithPassword(password),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(10*time.Second)),
-	)
-	if err != nil {
-		t.Errorf("failed to start container: %s", err)
-	}
-
-	defer func() {
-		if err := postgresContainer.Terminate(ctx); err != nil {
-			t.Errorf("failed to terminate container: %s", err)
-		}
-	}()
-
-	host, _ := postgresContainer.Host(context.Background())
-	port, _ := postgresContainer.MappedPort(context.Background(), "5432")
-
-	dsn := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		usr,
-		password,
-		host,
-		port.Port(),
-		dbName,
-	)
-
-	err = Migrations(configure.Config{DatabaseDsn: dsn})
-	if err != nil {
-		t.Error(err)
-	}
-	db := NewDatabase(dsn)
+	db := newTestDB(t)
 
 	type args struct {
 		ctx      context.Context
@@ -202,53 +296,9 @@ func TestDatabase_UserRegister(t *testing.T) {
 }
 
 func TestDatabase_UserLogin(t *testing.T) {
-	const (
-		usr      = "usr"
-		password = "pass"
-		dbName   = "gophkeeper"
-	)
+	db := newTestDB(t)
 
-	ctx := context.Background()
-
-	postgresContainer, err := postgres.Run(ctx,
-		"docker.io/postgres:16-alpine",
-		postgres.WithDatabase(dbName),
-		postgres.WithUsername(usr),
-		postgres.WithPassword(password),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(10*time.Second)),
-	)
-	if err != nil {
-		t.Errorf("failed to start container: %s", err)
-	}
-
-	defer func() {
-		if err := postgresContainer.Terminate(ctx); err != nil {
-			t.Errorf("failed to terminate container: %s", err)
-		}
-	}()
-
-	host, _ := postgresContainer.Host(context.Background())
-	port, _ := postgresContainer.MappedPort(context.Background(), "5432")
-
-	dsn := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		usr,
-		password,
-		host,
-		port.Port(),
-		dbName,
-	)
-
-	err = Migrations(configure.Config{DatabaseDsn: dsn})
-	if err != nil {
-		t.Error(err)
-	}
-	db := NewDatabase(dsn)
-
-	err = db.UserRegister(context.Background(), "test", "test")
+	err := db.UserRegister(context.Background(), "test", "test")
 	if err != nil {
 		t.Error(err)
 	}
@@ -292,53 +342,9 @@ func TestDatabase_UserLogin(t *testing.T) {
 }
 
 func TestDatabase_AddField(t *testing.T) {
-	const (
-		usr      = "usr"
-		password = "pass"
-		dbName   = "gophkeeper"
-	)
+	db := newTestDB(t)
 
-	ctx := context.Background()
-
-	postgresContainer, err := postgres.Run(ctx,
-		"docker.io/postgres:16-alpine",
-		postgres.WithDatabase(dbName),
-		postgres.WithUsername(usr),
-		postgres.WithPassword(password),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(10*time.Second)),
-	)
-	if err != nil {
-		t.Errorf("failed to start container: %s", err)
-	}
-
-	defer func() {
-		if err := postgresContainer.Terminate(ctx); err != nil {
-			t.Errorf("failed to terminate container: %s", err)
-		}
-	}()
-
-	host, _ := postgresContainer.Host(context.Background())
-	port, _ := postgresContainer.MappedPort(context.Background(), "5432")
-
-	dsn := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		usr,
-		password,
-		host,
-		port.Port(),
-		dbName,
-	)
-
-	err = Migrations(configure.Config{DatabaseDsn: dsn})
-	if err != nil {
-		t.Error(err)
-	}
-	db := NewDatabase(dsn)
-
-	err = db.UserRegister(context.Background(), "test", "test")
+	err := db.UserRegister(context.Background(), "test", "test")
 	if err != nil {
 		t.Error(err)
 	}
@@ -404,53 +410,9 @@ func TestDatabase_AddField(t *testing.T) {
 }
 
 func TestDatabase_EditField(t *testing.T) {
-	const (
-		usr      = "usr"
-		password = "pass"
-		dbName   = "gophkeeper"
-	)
+	db := newTestDB(t)
 
-	ctx := context.Background()
-
-	postgresContainer, err := postgres.Run(ctx,
-		"docker.io/postgres:16-alpine",
-		postgres.WithDatabase(dbName),
-		postgres.WithUsername(usr),
-		postgres.WithPassword(password),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(10*time.Second)),
-	)
-	if err != nil {
-		t.Errorf("failed to start container: %s", err)
-	}
-
-	defer func() {
-		if err := postgresContainer.Terminate(ctx); err != nil {
-			t.Errorf("failed to terminate container: %s", err)
-		}
-	}()
-
-	host, _ := postgresContainer.Host(context.Background())
-	port, _ := postgresContainer.MappedPort(context.Background(), "5432")
-
-	dsn := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		usr,
-		password,
-		host,
-		port.Port(),
-		dbName,
-	)
-
-	err = Migrations(configure.Config{DatabaseDsn: dsn})
-	if err != nil {
-		t.Error(err)
-	}
-	db := NewDatabase(dsn)
-
-	err = db.UserRegister(context.Background(), "test", "test")
+	err := db.UserRegister(context.Background(), "test", "test")
 	if err != nil {
 		t.Error(err)
 	}
@@ -522,53 +484,9 @@ func TestDatabase_EditField(t *testing.T) {
 }
 
 func TestDatabase_getUserID(t *testing.T) {
-	const (
-		usr      = "usr"
-		password = "pass"
-		dbName   = "gophkeeper"
-	)
+	db := newTestDB(t)
 
-	ctx := context.Background()
-
-	postgresContainer, err := postgres.Run(ctx,
-		"docker.io/postgres:16-alpine",
-		postgres.WithDatabase(dbName),
-		postgres.WithUsername(usr),
-		postgres.WithPassword(password),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(10*time.Second)),
-	)
-	if err != nil {
-		t.Errorf("failed to start container: %s", err)
-	}
-
-	defer func() {
-		if err := postgresContainer.Terminate(ctx); err != nil {
-			t.Errorf("failed to terminate container: %s", err)
-		}
-	}()
-
-	host, _ := postgresContainer.Host(context.Background())
-	port, _ := postgresContainer.MappedPort(context.Background(), "5432")
-
-	dsn := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		usr,
-		password,
-		host,
-		port.Port(),
-		dbName,
-	)
-
-	err = Migrations(configure.Config{DatabaseDsn: dsn})
-	if err != nil {
-		t.Error(err)
-	}
-	db := NewDatabase(dsn)
-
-	err = db.UserRegister(context.Background(), "test", "test")
+	err := db.UserRegister(context.Background(), "test", "test")
 	if err != nil {
 		t.Error(err)
 	}
@@ -611,53 +529,9 @@ func TestDatabase_getUserID(t *testing.T) {
 }
 
 func TestDatabase_DelField(t *testing.T) {
-	const (
-		usr      = "usr"
-		password = "pass"
-		dbName   = "gophkeeper"
-	)
+	db := newTestDB(t)
 
-	ctx := context.Background()
-
-	postgresContainer, err := postgres.Run(ctx,
-		"docker.io/postgres:16-alpine",
-		postgres.WithDatabase(dbName),
-		postgres.WithUsername(usr),
-		postgres.WithPassword(password),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(10*time.Second)),
-	)
-	if err != nil {
-		t.Errorf("failed to start container: %s", err)
-	}
-
-	defer func() {
-		if err := postgresContainer.Terminate(ctx); err != nil {
-			t.Errorf("failed to terminate container: %s", err)
-		}
-	}()
-
-	host, _ := postgresContainer.Host(context.Background())
-	port, _ := postgresContainer.MappedPort(context.Background(), "5432")
-
-	dsn := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		usr,
-		password,
-		host,
-		port.Port(),
-		dbName,
-	)
-
-	err = Migrations(configure.Config{DatabaseDsn: dsn})
-	if err != nil {
-		t.Error(err)
-	}
-	db := NewDatabase(dsn)
-
-	err = db.UserRegister(context.Background(), "test", "test")
+	err := db.UserRegister(context.Background(), "test", "test")
 	if err != nil {
 		t.Error(err)
 	}

@@ -2,7 +2,7 @@ version: '3.1'
 
 services:
   server:
-    image: golang:1.22.4
+    image: gophkeeper-server
     hostname: web
     restart: always
     build:
@@ -14,6 +14,9 @@ services:
     ports:
       - $PORT:$PORT
       - $PORT_REST:$PORT_REST
+    volumes:
+      - ./cmd/server/certs:/app/certs:ro
+      - server-data:/app/data
     depends_on:
       - db
 
@@ -34,3 +37,6 @@ services:
       - .env
     ports:
       - 80:80
+
+volumes:
+  server-data:

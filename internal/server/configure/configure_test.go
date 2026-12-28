@@ -3,6 +3,7 @@ package configure
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -39,6 +40,8 @@ func TestConfig_ReadConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SECRET_KEY", strings.Repeat("k", 32))
+			t.Setenv("WORK_PATH", t.TempDir())
 			var cfg Config
 			ok := cfg.ReadConfig()
 			assert.Equal(t, tt.want.ok, ok)
@@ -47,5 +50,12 @@ func TestConfig_ReadConfig(t *testing.T) {
 			assert.Equal(t, tt.want.cfg.StaticPath, cfg.StaticPath)
 			assert.Equal(t, tt.want.cfg.DatabaseDsn, cfg.DatabaseDsn)
 		})
+	}
+}
+
+func TestConfig_SecretKeyRequired(t *testing.T) {
+	for _, key := range []string{"", "short"} {
+		cfg := Config{SecretKey: key, WorkPath: t.TempDir()}
+		assert.Equal(t, false, cfg.checkConfig())
 	}
 }

@@ -3,6 +3,8 @@ package restmode
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"mime"
 	"net/http"
@@ -16,7 +18,7 @@ import (
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -45,32 +47,66 @@ func isHeaderAllowed(s string) (string, bool) {
 	return s, false
 }
 
-// Run запуск REST сервера.
-func Run(cfg configure.Config) {
-	ctx := context.Background()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	mux := http.NewServeMux()
+// gatewayCredentials настраивает TLS для подключения шлюза к gRPC серверу этого же
+// процесса: доверенным считается только собственный сертификат сервера.
+func gatewayCredentials(cfg configure.Config) (credentials.TransportCredentials, error) {
+	pair, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
 
+	serverName := "localhost"
+	if len(leaf.DNSNames) > 0 {
+		// Имя вида *.example.com заменяем подходящим под маску.
+		serverName = strings.Replace(leaf.DNSNames[0], "*", "gateway", 1)
+	}
+	return credentials.NewTLS(&tls.Config{
+		RootCAs:    pool,
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+	}), nil
+}
+
+func newHandler(ctx context.Context, cfg configure.Config) (http.Handler, error) {
 	gwmux := runtime.NewServeMux(
 		runtime.WithOutgoingHeaderMatcher(isHeaderAllowed),
 		runtime.WithMetadata(func(_ context.Context, request *http.Request) metadata.MD {
-			md := map[string]string{
-				"Authorization": request.Header.Get("Authorization"),
-			}
-
-			return metadata.New(md)
+			return metadata.Pairs("Authorization", request.Header.Get("Authorization"))
 		}))
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	err := proto.RegisterGophKeeperHandlerFromEndpoint(ctx, gwmux, fmt.Sprintf("127.0.0.1:%s", cfg.Port), opts)
+
+	creds, err := gatewayCredentials(cfg)
 	if err != nil {
-		panic(err)
+		return nil, err
+	}
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	err = proto.RegisterGophKeeperHandlerFromEndpoint(ctx, gwmux, fmt.Sprintf("127.0.0.1:%s", cfg.Port), opts)
+	if err != nil {
+		return nil, err
 	}
 
+	mux := http.NewServeMux()
 	mux.Handle("/", gwmux)
 	serveSwagger(mux, cfg)
+	return mux, nil
+}
 
-	if err := http.ListenAndServe(fmt.Sprintf(":%s", cfg.PortRest), mux); err != nil {
-		panic(err)
+// Run запуск REST сервера.
+func Run(cfg configure.Config) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	handler, err := newHandler(ctx, cfg)
+	if err != nil {
+		logger.Log.Panic("Не удалось запустить REST сервер", zap.Error(err))
+	}
+
+	if err := http.ListenAndServe(fmt.Sprintf(":%s", cfg.PortRest), handler); err != nil {
+		logger.Log.Panic("Не удалось запустить REST сервер", zap.Error(err))
 	}
 }

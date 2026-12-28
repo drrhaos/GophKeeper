@@ -1,0 +1,5 @@
+.git
+.env
+cmd/server/certs
+cmd/server/data
+data
