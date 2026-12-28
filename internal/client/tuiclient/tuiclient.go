@@ -7,7 +7,6 @@ import (
 	"image"
 	"os"
 	"path/filepath"
-	"sort"
 
 	"gophkeeper/internal/client/configure"
 	"gophkeeper/internal/client/grpcclient"
@@ -20,6 +19,7 @@ import (
 type Form struct {
 	ui       tui.UI
 	listRows *tui.List
+	treeRows []treeRow // строки дерева в том же порядке, что и в listRows
 	cfg      configure.Config
 
 	statusField    *tui.Label
@@ -87,9 +87,7 @@ func (fm *Form) NewForm(cfg configure.Config, buildVersion string, buildDate str
 		fm.statusBar.SetText(err.Error())
 	}
 
-	if len(fm.listFields.GetData()) > 0 {
-		fm.listRows.Select(0)
-	}
+	fm.selectFirst()
 	fm.setChainFocus(0)
 	if err := fm.ui.Run(); err != nil {
 		panic(err)
@@ -220,23 +218,67 @@ func (fm *Form) build() *tui.Box {
 func (fm *Form) loadItems() error {
 	var err error
 	fm.listFields, err = fm.cli.GetListFields()
-	fm.listRows.RemoveItems()
-	uuids := make([]string, 0, len(fm.listFields.GetData()))
-	for uuid := range fm.listFields.GetData() {
-		uuids = append(uuids, uuid)
-	}
-	sort.Strings(uuids)
-	fm.listRows.AddItems(uuids...)
+	fm.renderTree()
 	return err
+}
+
+// renderTree перестраивает дерево имен и сбрасывает выбор.
+func (fm *Form) renderTree() {
+	fm.treeRows = buildTree(fm.listFields.GetData())
+	fm.listRows.RemoveItems()
+	for _, row := range fm.treeRows {
+		fm.listRows.AddItems(row.label)
+	}
+}
+
+// selectRecord выбирает запись в дереве.
+func (fm *Form) selectRecord(uuid string) {
+	for i, row := range fm.treeRows {
+		if row.uuid == uuid {
+			fm.listRows.Select(i)
+			return
+		}
+	}
+}
+
+// selectFirst выбирает первую запись, пропуская папки.
+func (fm *Form) selectFirst() {
+	fm.listRows.SetSelected(-1)
+	fm.moveSelection(1)
+}
+
+// moveSelection переходит к соседней записи по кругу, пропуская папки.
+func (fm *Form) moveSelection(step int) {
+	total := len(fm.treeRows)
+	i := fm.listRows.Selected()
+	if i < 0 && step < 0 {
+		i = 0
+	}
+	for range fm.treeRows {
+		i = (i + step + total) % total
+		if fm.treeRows[i].uuid != "" {
+			fm.listRows.Select(i)
+			return
+		}
+	}
+}
+
+// currentUUID возвращает UUID выбранной записи или пустую строку.
+func (fm *Form) currentUUID() string {
+	if i := fm.listRows.Selected(); i >= 0 && i < len(fm.treeRows) {
+		return fm.treeRows[i].uuid
+	}
+	return ""
 }
 
 // selected возвращает UUID выбранной записи.
 func (fm *Form) selected() (string, bool) {
-	if i := fm.listRows.Selected(); i < 0 || i >= fm.listRows.Length() {
+	uuid := fm.currentUUID()
+	if uuid == "" {
 		fm.statusBar.SetText("Запись не выбрана")
 		return "", false
 	}
-	return fm.listRows.SelectedItem(), true
+	return uuid, true
 }
 
 func (fm *Form) resetChanges() {
@@ -281,6 +323,8 @@ func (fm *Form) saveField(_ *tui.Button) {
 	fm.listFields.Data[uuid] = res.Data
 
 	fm.resetChanges()
+	fm.renderTree()
+	fm.selectRecord(uuid)
 	fm.setChainFocus(0)
 	fm.statusBar.SetText("Запись успешно сохранена")
 }
@@ -298,18 +342,12 @@ func (fm *Form) addField(_ *tui.Button) {
 	}
 
 	err = fm.loadItems()
-	for i := 0; i < fm.listRows.Length(); i++ {
-		fm.listRows.SetSelected(i)
-		if fm.listRows.SelectedItem() == res.GetUuid() {
-			fm.listRows.Select(i)
-			break
-		}
-	}
+	fm.selectRecord(res.GetUuid())
 	if err != nil {
 		fm.statusBar.SetText(err.Error())
 		return
 	}
-	fm.statusBar.SetText(fmt.Sprintf("Запись успешно добавлена %s", res.GetUuid()))
+	fm.statusBar.SetText("Запись успешно добавлена")
 }
 
 func (fm *Form) deleteField(_ *tui.Button) {
@@ -328,40 +366,34 @@ func (fm *Form) deleteField(_ *tui.Button) {
 		return
 	}
 	err = fm.loadItems()
-	if fm.listRows.Length() > 0 {
-		fm.listRows.Select(0)
-	}
+	fm.selectFirst()
 	if err != nil {
 		fm.statusBar.SetText(err.Error())
 		return
 	}
-	fm.statusBar.SetText(fmt.Sprintf("Запись успешно удалена %s", uuid))
+	fm.statusBar.SetText("Запись успешно удалена")
 }
 
 func (fm *Form) cancelField(_ *tui.Button) {
 	if !fm.change {
 		return
 	}
-	uuid, ok := fm.selected()
-	if !ok {
+	if _, ok := fm.selected(); !ok {
 		return
 	}
 
 	fm.resetChanges()
 	fm.setFeld(fm.listRows)
 	fm.setChainFocus(0)
-	fm.statusBar.SetText(fmt.Sprintf("Изменения отменены %s", uuid))
+	fm.statusBar.SetText("Изменения отменены")
 }
 
-func (fm *Form) setFeld(l *tui.List) {
+func (fm *Form) setFeld(_ *tui.List) {
 	if fm.change {
 		return
 	}
 
-	field := &proto.FieldKeep{}
-	if i := l.Selected(); i >= 0 && i < l.Length() {
-		field = fm.listFields.GetData()[l.SelectedItem()]
-	}
+	field := fm.listFields.GetData()[fm.currentUUID()]
 	fm.nameEdit.SetText(field.GetName())
 	fm.loginEdit.SetText(field.GetLogin())
 	fm.passwordEdit.SetText(field.GetPassword())
@@ -538,23 +570,15 @@ func (fm *Form) setChanged(_ *tui.TextEdit) {
 }
 
 func (fm *Form) upList() {
-	if fm.change || fm.fileMode || fm.listRows.Length() == 0 {
+	if fm.change || fm.fileMode {
 		return
 	}
-	if fm.listRows.Selected() > 0 {
-		fm.listRows.Select(fm.listRows.Selected() - 1)
-	} else {
-		fm.listRows.Select(fm.listRows.Length() - 1)
-	}
+	fm.moveSelection(-1)
 }
 
 func (fm *Form) downList() {
-	if fm.change || fm.fileMode || fm.listRows.Length() == 0 {
+	if fm.change || fm.fileMode {
 		return
 	}
-	if fm.listRows.Selected() < fm.listRows.Length()-1 {
-		fm.listRows.Select(fm.listRows.Selected() + 1)
-	} else {
-		fm.listRows.Select(0)
-	}
+	fm.moveSelection(1)
 }
