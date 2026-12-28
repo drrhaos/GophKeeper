@@ -2,16 +2,19 @@
 package restmode
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"fmt"
+	"errors"
+	"math"
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 
 	"gophkeeper/internal/logger"
 	"gophkeeper/internal/server/configure"
+	"gophkeeper/internal/server/gateway"
 
 	"gophkeeper/pkg/proto"
 
@@ -20,6 +23,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+)
+
+const (
+	uploadPath       = "/api/upload"
+	maxBodySize      = 4 << 20 // как предел сообщения gRPC сервера
+	headerTimeout    = 10 * time.Second
+	keepAliveTimeout = 2 * time.Minute
 )
 
 var allowedHeaders = map[string]struct{}{
@@ -48,65 +58,69 @@ func isHeaderAllowed(s string) (string, bool) {
 }
 
 // gatewayCredentials настраивает TLS для подключения шлюза к gRPC серверу этого же
-// процесса: доверенным считается только собственный сертификат сервера.
-func gatewayCredentials(cfg configure.Config) (credentials.TransportCredentials, error) {
-	pair, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
-	if err != nil {
-		return nil, err
-	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return nil, err
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(leaf)
-
-	serverName := "localhost"
-	if len(leaf.DNSNames) > 0 {
-		// Имя вида *.example.com заменяем подходящим под маску.
-		serverName = strings.Replace(leaf.DNSNames[0], "*", "gateway", 1)
-	}
+// процесса. Вместо имени и срока действия сравнивается сам сертификат: имя может не
+// включать 127.0.0.1, а истекший сертификат не должен останавливать REST.
+func gatewayCredentials(cert tls.Certificate) credentials.TransportCredentials {
 	return credentials.NewTLS(&tls.Config{
-		RootCAs:    pool,
-		ServerName: serverName,
+		InsecureSkipVerify: true, //nolint:gosec // проверяет VerifyConnection
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if !bytes.Equal(state.PeerCertificates[0].Raw, cert.Certificate[0]) {
+				return errors.New("сертификат gRPC сервера не совпадает с сертификатом шлюза")
+			}
+			return nil
+		},
 		MinVersion: tls.VersionTLS12,
-	}), nil
+	})
 }
 
-func newHandler(ctx context.Context, cfg configure.Config) (http.Handler, error) {
+func newHandler(ctx context.Context, cfg configure.Config, cert tls.Certificate) (http.Handler, error) {
 	gwmux := runtime.NewServeMux(
 		runtime.WithOutgoingHeaderMatcher(isHeaderAllowed),
 		runtime.WithMetadata(func(_ context.Context, request *http.Request) metadata.MD {
-			return metadata.Pairs("Authorization", request.Header.Get("Authorization"))
+			return gateway.Metadata(request)
 		}))
 
-	creds, err := gatewayCredentials(cfg)
-	if err != nil {
-		return nil, err
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(gatewayCredentials(cert)),
+		// Список записей может быть больше стандартных 4 МиБ.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)),
 	}
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
-	err = proto.RegisterGophKeeperHandlerFromEndpoint(ctx, gwmux, fmt.Sprintf("127.0.0.1:%s", cfg.Port), opts)
+	err := proto.RegisterGophKeeperHandlerFromEndpoint(ctx, gwmux, "127.0.0.1:"+cfg.Port, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/", gwmux)
+	mux.Handle("/", limitBody(gwmux))
 	serveSwagger(mux, cfg)
-	return mux, nil
+	return idleTimeout(mux), nil
 }
 
-// Run запуск REST сервера.
-func Run(cfg configure.Config) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+// limitBody ограничивает тело запроса: шлюз читает его в память целиком. Файлы
+// шлюз передает частями, их размер ограничивает gRPC сервер.
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != uploadPath {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
-	handler, err := newHandler(ctx, cfg)
+// NewServer создает REST сервер с тем же сертификатом, что и у gRPC сервера.
+// Соединение шлюза с gRPC сервером закрывается при отмене ctx.
+func NewServer(ctx context.Context, cfg configure.Config, cert tls.Certificate) (*http.Server, error) {
+	handler, err := newHandler(ctx, cfg, cert)
 	if err != nil {
-		logger.Log.Panic("Не удалось запустить REST сервер", zap.Error(err))
+		return nil, err
 	}
-
-	if err := http.ListenAndServe(fmt.Sprintf(":%s", cfg.PortRest), handler); err != nil {
-		logger.Log.Panic("Не удалось запустить REST сервер", zap.Error(err))
-	}
+	return &http.Server{
+		Handler:   handler,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		// ReadTimeout и WriteTimeout обрывали бы долгую передачу файлов, вместо них
+		// обработчик ограничивает время простоя.
+		ReadHeaderTimeout: headerTimeout,
+		IdleTimeout:       keepAliveTimeout,
+		ErrorLog:          zap.NewStdLog(logger.Log),
+	}, nil
 }

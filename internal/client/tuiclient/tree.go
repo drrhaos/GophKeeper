@@ -4,7 +4,7 @@ import (
 	"sort"
 	"strings"
 
-	"gophkeeper/pkg/proto"
+	"gophkeeper/internal/client/keeper"
 )
 
 const (
@@ -15,13 +15,31 @@ const (
 
 // treeRow описывает строку дерева. У папок uuid пуст.
 type treeRow struct {
-	label string
-	uuid  string
+	label     string
+	uuid      string
+	folder    string // полный путь папки, у записей пуст
+	indent    int    // длина отступа в label в байтах
+	total     int    // число записей в папке вместе с вложенными
+	collapsed bool
+	pending   bool
 }
 
+// key возвращает ключ строки, который не меняется при перестройке дерева.
+func (r treeRow) key() string {
+	if r.uuid != "" {
+		return recordKey(r.uuid)
+	}
+	return folderKey(r.folder)
+}
+
+func recordKey(id string) string { return "r:" + id }
+
+func folderKey(path string) string { return "f:" + path }
+
 type treeLeaf struct {
-	name string
-	uuid string
+	name    string
+	uuid    string
+	pending bool
 }
 
 type treeNode struct {
@@ -36,7 +54,7 @@ func newTreeNode() *treeNode {
 // splitName делит имя вида "Работа/Почта" на папки и имя записи.
 func splitName(name string) (folders []string, leaf string) {
 	var parts []string
-	for _, part := range strings.Split(name, pathSeparator) {
+	for _, part := range strings.Split(clean(name), pathSeparator) {
 		// Fields заодно убирает переводы строк, которые ломают список.
 		if part = strings.Join(strings.Fields(part), " "); part != "" {
 			parts = append(parts, part)
@@ -49,10 +67,11 @@ func splitName(name string) (folders []string, leaf string) {
 }
 
 // buildTree строит дерево имен записей: сначала папки, затем записи по алфавиту.
-func buildTree(fields map[string]*proto.FieldKeep) []treeRow {
+// Содержимое папок из collapsed пропускается.
+func buildTree(records []keeper.Record, collapsed map[string]bool) []treeRow {
 	root := newTreeNode()
-	for uuid, field := range fields {
-		folders, leaf := splitName(field.GetName())
+	for _, rec := range records {
+		folders, leaf := splitName(rec.Name)
 		node := root
 		for _, folder := range folders {
 			if node.folders[folder] == nil {
@@ -60,9 +79,18 @@ func buildTree(fields map[string]*proto.FieldKeep) []treeRow {
 			}
 			node = node.folders[folder]
 		}
-		node.leaves = append(node.leaves, treeLeaf{name: leaf, uuid: uuid})
+		node.leaves = append(node.leaves, treeLeaf{name: leaf, uuid: rec.ID, pending: rec.Pending})
 	}
-	return root.rows("", true)
+	return root.rows("", "", true, collapsed)
+}
+
+// total возвращает число записей в папке и ее подпапках.
+func (n *treeNode) total() int {
+	total := len(n.leaves)
+	for _, folder := range n.folders {
+		total += folder.total()
+	}
+	return total
 }
 
 func less(a, b string) bool {
@@ -72,7 +100,7 @@ func less(a, b string) bool {
 	return a < b
 }
 
-func (n *treeNode) rows(indent string, isRoot bool) []treeRow {
+func (n *treeNode) rows(indent string, path string, isRoot bool, collapsed map[string]bool) []treeRow {
 	names := make([]string, 0, len(n.folders))
 	for name := range n.folders {
 		names = append(names, name)
@@ -106,8 +134,15 @@ func (n *treeNode) rows(indent string, isRoot bool) []treeRow {
 	}
 	for i, name := range names {
 		own, children := next(i)
-		rows = append(rows, treeRow{label: own + name + pathSeparator})
-		rows = append(rows, n.folders[name].rows(children, false)...)
+		folder := path + name + pathSeparator
+		row := treeRow{
+			label: own + name + pathSeparator, folder: folder, indent: len(own),
+			total: n.folders[name].total(), collapsed: collapsed[folder],
+		}
+		rows = append(rows, row)
+		if !row.collapsed {
+			rows = append(rows, n.folders[name].rows(children, folder, false, collapsed)...)
+		}
 	}
 	for i, leaf := range n.leaves {
 		own, _ := next(len(names) + i)
@@ -116,7 +151,7 @@ func (n *treeNode) rows(indent string, isRoot bool) []treeRow {
 		if count[leaf.name] > 1 || leaf.name == unnamedLabel {
 			label += " " + leaf.uuid[:min(shortIDLen, len(leaf.uuid))]
 		}
-		rows = append(rows, treeRow{label: label, uuid: leaf.uuid})
+		rows = append(rows, treeRow{label: label, uuid: leaf.uuid, indent: len(own), pending: leaf.pending})
 	}
 	return rows
 }

@@ -34,6 +34,8 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
 message RegisterRequest  {
 	string login = 1;
     string password = 2;
+    // Ключ данных, зашифрованный секретом пользователя. Сервер его не читает.
+    bytes wrapped_key = 3;
 }
 
 message RegisterResponse {
@@ -49,6 +51,17 @@ message LoginRequest  {
 message LoginResponse {
     string token = 1;
     string error = 2;
+    // Пусто, если пользователь создан через REST и ключ еще не задан.
+    bytes wrapped_key = 3;
+}
+
+message SetKeyRequest {
+    // Текущее значение на сервере. При несовпадении возвращается ABORTED.
+    bytes old_wrapped_key = 1;
+    bytes wrapped_key = 2;
+}
+
+message SetKeyResponse {
 }
 
 message FieldKeep  {
@@ -66,26 +79,36 @@ message FieldKeep  {
 
 message AddFieldKeepRequest {
     FieldKeep data = 1;
+    // UUID, созданный клиентом. Если пуст, его создает сервер.
+    // Если запись с таким UUID уже есть или была удалена, возвращается ALREADY_EXISTS.
+    string uuid = 2;
 }
 
 message AddFieldKeepResponse {
     string uuid = 1;
     FieldKeep data = 2;
     string error = 3;
+    int64 version = 4;
 }
 
 message EditFieldKeepRequest {
     string uuid = 1;
     FieldKeep data = 2;
+    // Версия, на основе которой сделана правка. Если на сервере другая версия,
+    // возвращается ABORTED. 0 отключает проверку.
+    int64 base_version = 3;
 }
 
 message EditFieldKeepResponse {
     FieldKeep data = 1;
     string error = 2;
+    int64 version = 3;
 }
 
 message DeleteFieldKeepRequest {
     string uuid = 1;
+    // См. EditFieldKeepRequest.base_version.
+    int64 base_version = 2;
 }
 
 message DeleteFieldKeepResponse {
@@ -97,9 +120,17 @@ message ListFieldsKeepRequest {
     
 }
 
-message ListFielsdKeepResponse {
+message ListFieldsKeepResponse {
     map<string, FieldKeep> data = 1;
     string error = 2;
+    // Версии записей: начинаются с 1 и растут при каждой правке.
+    map<string, int64> versions = 3;
+    // Версии файлов: растут при каждой загрузке, 0 - файла нет.
+    map<string, int64> file_versions = 4;
+    // UUID удаленных записей пользователя. Если записи нет ни в data, ни здесь,
+    // сервер ее потерял (например, восстановлен из старой копии), и клиент
+    // отправляет ее снова.
+    repeated string deleted = 5;
 }
 
 message FileUploadRequest {
@@ -111,6 +142,7 @@ message FileUploadRequest {
 message FileUploadResponse {
     string file_name = 1;
     uint32 size = 2;
+    int64 file_version = 3;
 }
 
 
@@ -138,6 +170,20 @@ service GophKeeper {
         option(google.api.http) = {
          post: "/api/login"
          body: "*"
+        };
+    };
+    rpc SetKey (SetKeyRequest) returns (SetKeyResponse)
+    {
+        option(google.api.http) = {
+            put: "/api/key"
+            body: "*"
+        };
+        option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+            security: {
+                security_requirement: {
+                    key: "bearer"
+                };
+            };
         };
     };
     rpc AddField (AddFieldKeepRequest) returns (AddFieldKeepResponse)
@@ -182,7 +228,7 @@ service GophKeeper {
             };
         };
     };
-    rpc ListFields (ListFieldsKeepRequest) returns (ListFielsdKeepResponse)
+    rpc ListFields (ListFieldsKeepRequest) returns (ListFieldsKeepResponse)
     {
         option(google.api.http) = {
             get: "/api/list"

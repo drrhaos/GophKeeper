@@ -1,42 +1,32 @@
-version: '3.1'
-
 services:
   server:
     image: gophkeeper-server
-    hostname: web
-    restart: always
-    build:
-      context: .
-      dockerfile: ./Dockerfile
-    command: './cmd/server/gophkeeper -s /app/swagger-ui/'
-    env_file:
-      - .env
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 15s
+    environment:
+      TLS_HOSTS: ${TLS_HOSTS:-}
+      REGISTRATION: ${REGISTRATION:-closed}
+      # Пусто - встроенная база SQLite
+      DATABASE_DSN: ${DATABASE_DSN:-}
     ports:
-      - $PORT:$PORT
-      - $PORT_REST:$PORT_REST
+      - ${PORT:-8080}:8080
+      - ${PORT_REST:-8081}:8081
     volumes:
-      - ./cmd/server/certs:/app/certs:ro
-      - server-data:/app/data
-    depends_on:
-      - db
+      - server-data:/data
 
+  # Необязательно: docker compose --profile postgres up -d
   db:
-    image: postgres
-    hostname: db
-    restart: always
-    env_file:
-      - .env
-    ports:
-      - 5432:5432
-
-  pgadmin:
-    image: dpage/pgadmin4
-    hostname: pgadmin4
-    restart: always
-    env_file:
-      - .env
-    ports:
-      - 80:80
+    profiles: [postgres]
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gophkeeper
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - db-data:/var/lib/postgresql/data
 
 volumes:
   server-data:
+  db-data:

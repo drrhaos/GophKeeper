@@ -37,6 +37,7 @@ archives:
         formats: [zip]
     files:
       - README.md
+      - LICENSE
 
   - id: server
     ids: [server]
@@ -45,8 +46,8 @@ archives:
     format_overrides: *windows
     files:
       - README.md
+      - LICENSE
       - swagger-ui/*
-      - tools/gen_certs.sh
 
 checksum:
   name_template: checksums.txt

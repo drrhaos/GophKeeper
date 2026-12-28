@@ -3,13 +3,13 @@ package tuiclient
 import (
 	"testing"
 
-	"gophkeeper/pkg/proto"
+	"gophkeeper/internal/client/keeper"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestBuildTree(t *testing.T) {
+	t.Parallel()
 	names := map[string]string{
 		"id-mail":     "Работа/Почта",
 		"id-vpn":      "Работа/Сеть/VPN",
@@ -20,9 +20,13 @@ func TestBuildTree(t *testing.T) {
 		"22222222-bb": "Дубль",
 		"33333333-cc": "",
 	}
-	fields := map[string]*proto.FieldKeep{}
+	var records []keeper.Record
 	for id, name := range names {
-		fields[id] = &proto.FieldKeep{Name: name}
+		records = append(records, keeper.Record{ID: id, Name: name})
+	}
+	var got []treeRow
+	for _, row := range buildTree(records, nil) {
+		got = append(got, treeRow{label: row.label, uuid: row.uuid})
 	}
 	assert.Equal(t, []treeRow{
 		{label: "Работа/"},
@@ -35,39 +39,31 @@ func TestBuildTree(t *testing.T) {
 		{label: "Дубль 11111111", uuid: "11111111-aa"},
 		{label: "Дубль 22222222", uuid: "22222222-bb"},
 		{label: "Работа", uuid: "id-work"},
-	}, buildTree(fields))
-	assert.Empty(t, buildTree(nil))
+	}, got)
+	assert.Empty(t, buildTree(nil, nil))
 }
 
-func TestForm_TreeNavigation(t *testing.T) {
-	fm, _ := newTestForm(t)
-	ids := map[string]string{}
-	for _, name := range []string{"b/two", "a/one", "three"} {
-		fm.addField(nil)
-		id, ok := fm.selected()
-		require.True(t, ok)
-		fm.nameEdit.SetText(name)
-		fm.setChanged(nil)
-		fm.saveField(nil)
+func TestBuildTree_Collapsed(t *testing.T) {
+	t.Parallel()
+	records := []keeper.Record{{ID: "1", Name: "a/b/x"}, {ID: "2", Name: "a/y"}, {ID: "3", Name: "z"}}
+	rows := buildTree(records, map[string]bool{"a/": true})
+	assert.Len(t, rows, 2)
+	assert.Equal(t, treeRow{label: "a/", folder: "a/", total: 2, collapsed: true}, rows[0])
+}
 
-		// После переименования выбранной остается та же запись.
-		assert.Equal(t, id, fm.currentUUID())
-		assert.Equal(t, name, fm.nameEdit.Text())
-		ids[name] = id
+func TestClean(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "красный", clean("\x1b[31mкрасный\x1b[0m"))
+	assert.Equal(t, "a b]0;title", clean("a\nb\x1b]0;title\x07"))
+	assert.Equal(t, "exe.txt", clean("\u202eexe.txt"))
+	assert.Equal(t, "a?b", clean("a\xffb"))
+}
+
+func TestSafeFileName(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"../../.bashrc": ".bashrc", `C:\x\a?.txt`: "a_.txt", "..": "file", "": "file", "док.pdf": "док.pdf",
+	} {
+		assert.Equal(t, want, safeFileName(in), in)
 	}
-
-	fm.selectFirst()
-	for _, name := range []string{"a/one", "b/two", "three", "a/one"} {
-		assert.Equal(t, ids[name], fm.currentUUID())
-		assert.Equal(t, name, fm.nameEdit.Text())
-		fm.downList()
-	}
-	fm.selectFirst()
-	fm.upList()
-	assert.Equal(t, ids["three"], fm.currentUUID())
-
-	fm.selectRecord(ids["a/one"])
-	fm.deleteField(nil)
-	assert.Equal(t, ids["b/two"], fm.currentUUID())
-	assert.Len(t, fm.treeRows, 3)
 }

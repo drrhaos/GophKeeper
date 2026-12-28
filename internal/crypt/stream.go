@@ -4,9 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/cipher"
-	"crypto/hkdf"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -14,19 +12,16 @@ import (
 
 // Формат файла: сигнатура, соль и блоки AES-GCM по chunkSize байт.
 // Номер блока и признак последнего блока входят в nonce, поэтому перестановка
-// блоков и обрезка файла обнаруживаются при расшифровке.
+// блоков и обрезка файла обнаруживаются при расшифровке. Ключ файла зависит от
+// идентификатора записи, поэтому файл нельзя выдать за файл другой записи.
 const (
-	fileMagic    = "GKFILE2\n"
+	fileMagic    = "GKFILE3\n"
 	fileSaltSize = 32
 	chunkSize    = 64 * 1024
 )
 
-func (c *Cipher) fileAEAD(salt []byte) (cipher.AEAD, error) {
-	key, err := hkdf.Key(sha256.New, c.key, salt, "gophkeeper file", keySize)
-	if err != nil {
-		return nil, err
-	}
-	return newGCM(key)
+func (c *Cipher) fileAEAD(id string, salt []byte) (cipher.AEAD, error) {
+	return c.derive(salt, "gophkeeper file\x00"+id)
 }
 
 func chunkNonce(size int, number uint64, last bool) []byte {
@@ -54,13 +49,13 @@ func readChunk(r *bufio.Reader, buf []byte) (n int, last bool, err error) {
 	return n, false, err
 }
 
-// EncryptStream шифрует src и записывает результат в dst.
-func (c *Cipher) EncryptStream(dst io.Writer, src io.Reader) error {
+// EncryptStream шифрует файл src записи id и записывает результат в dst.
+func (c *Cipher) EncryptStream(id string, dst io.Writer, src io.Reader) error {
 	salt := make([]byte, fileSaltSize)
 	if _, err := rand.Read(salt); err != nil {
 		return err
 	}
-	aead, err := c.fileAEAD(salt)
+	aead, err := c.fileAEAD(id, salt)
 	if err != nil {
 		return err
 	}
@@ -84,9 +79,9 @@ func (c *Cipher) EncryptStream(dst io.Writer, src io.Reader) error {
 	}
 }
 
-// DecryptStream расшифровывает src и записывает результат в dst.
+// DecryptStream расшифровывает файл src записи id и записывает результат в dst.
 // Данные без сигнатуры отклоняются: сервер не может подменить файл незашифрованным.
-func (c *Cipher) DecryptStream(dst io.Writer, src io.Reader) error {
+func (c *Cipher) DecryptStream(id string, dst io.Writer, src io.Reader) error {
 	r := bufio.NewReader(src)
 	header := make([]byte, len(fileMagic)+fileSaltSize)
 	if _, err := io.ReadFull(r, header); err != nil {
@@ -98,7 +93,7 @@ func (c *Cipher) DecryptStream(dst io.Writer, src io.Reader) error {
 	if !bytes.HasPrefix(header, []byte(fileMagic)) {
 		return ErrDecrypt
 	}
-	aead, err := c.fileAEAD(header[len(fileMagic):])
+	aead, err := c.fileAEAD(id, header[len(fileMagic):])
 	if err != nil {
 		return err
 	}

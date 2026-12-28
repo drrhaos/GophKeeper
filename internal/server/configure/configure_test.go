@@ -53,9 +53,45 @@ func TestConfig_ReadConfig(t *testing.T) {
 	}
 }
 
-func TestConfig_SecretKeyRequired(t *testing.T) {
-	for _, key := range []string{"", "short"} {
-		cfg := Config{SecretKey: key, WorkPath: t.TempDir()}
-		assert.Equal(t, false, cfg.checkConfig())
+func TestConfig_Check(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		ok   bool
+	}{
+		{"без настроек", Config{}, true},
+		{"длинный ключ", Config{SecretKey: strings.Repeat("k", 32)}, true},
+		{"короткий ключ", Config{SecretKey: "short"}, false},
+		{"свой сертификат", Config{CertFile: "a", KeyFile: "b"}, true},
+		{"сертификат без ключа", Config{CertFile: "a"}, false},
+		{"ключ без сертификата", Config{KeyFile: "a"}, false},
+		{"отрицательный размер", Config{MaxFileSize: -1}, false},
+		{"слишком большой размер", Config{MaxFileSize: 1 << 32}, false},
+		{"регистрация открыта", Config{Registration: "open"}, true},
+		{"неверная регистрация", Config{Registration: "true"}, false},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.WorkPath = t.TempDir()
+			assert.Equal(t, tt.ok, tt.cfg.checkConfig())
+		})
+	}
+}
+
+func TestConfig_Defaults(t *testing.T) {
+	cfg := Config{WorkPath: t.TempDir()}
+	assert.Equal(t, true, cfg.checkConfig())
+	assert.Equal(t, int64(100<<20), cfg.MaxFileSize)
+	assert.Equal(t, RegistrationClosed, cfg.Registration)
+}
+
+func TestConfig_Env(t *testing.T) {
+	t.Setenv("MAX_FILE_SIZE", "123")
+	t.Setenv("TLS_HOSTS", "a,b")
+	var cfg Config
+	assert.NilError(t, cfg.readEnv())
+	assert.Equal(t, int64(123), cfg.MaxFileSize)
+	assert.Equal(t, "a,b", cfg.TLSHosts)
+	t.Setenv("MAX_FILE_SIZE", "many")
+	assert.Equal(t, true, cfg.readEnv() != nil)
 }

@@ -1,0 +1,62 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_call: # используется перед выпуском релиза
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.26"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: unit
+            packages: $(go list ./... | grep -v internal/store/pg)
+          - name: postgres
+            packages: ./internal/store/pg
+    name: test (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - run: go vet ${{ matrix.packages }}
+      - run: go test -race ${{ matrix.packages }}
+
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd internal | tee /dev/stderr)"
+      - name: go mod tidy
+        run: go mod tidy -diff
+      - name: cross build
+        run: |
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              echo "$os/$arch"
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build ./cmd/... || exit 1
+            done
+          done
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./cmd/... ./internal/...

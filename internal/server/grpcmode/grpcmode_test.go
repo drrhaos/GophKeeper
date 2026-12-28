@@ -1,4 +1,3 @@
-// Package grpcmode запускает сервер.
 package grpcmode
 
 import (
@@ -7,8 +6,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,559 +17,322 @@ import (
 	"gophkeeper/pkg/proto"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 var conf = configure.Config{SecretKey: "0123456789abcdef0123456789abcdef"}
 
-func TestGophKeeperServer_Register(t *testing.T) {
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserRegister", mock.Anything, "test", "test").Return(store.ErrLoginDuplicate)
-	mockStore.On("UserRegister", mock.Anything, "test2", "test").Return(nil)
-	storeKeeper.SetStorage(mockStore)
-
-	type fields struct {
-		UnimplementedGophKeeperServer proto.UnimplementedGophKeeperServer
-		cfg                           configure.Config
-	}
-	type args struct {
-		ctx context.Context
-		in  *proto.RegisterRequest
-	}
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		want    *proto.RegisterResponse
-		wantErr bool
-	}{
-		{
-			name: "Positive #1",
-			args: args{
-				ctx: context.Background(),
-				in: &proto.RegisterRequest{
-					Login:    "test",
-					Password: "test",
-				},
-			},
-			fields: fields{
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-				cfg:                           conf,
-			},
-			want:    &proto.RegisterResponse{},
-			wantErr: true,
-		},
-		{
-			name: "Negative #2",
-			args: args{
-				ctx: context.Background(),
-				in: &proto.RegisterRequest{
-					Login:    "test2",
-					Password: "test",
-				},
-			},
-			fields: fields{
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-				cfg:                           conf,
-			},
-			want: &proto.RegisterResponse{
-				Token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3MjA3MzI0MDQsInVzZXJuYW1lIjoidGVzdDIifQ.wxicxzfUPXyReBwUQ5FdEMibB0_KNoRT2jOuhRrieI4",
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms := &GophKeeperServer{
-				UnimplementedGophKeeperServer: tt.fields.UnimplementedGophKeeperServer,
-				Storage:                       storeKeeper,
-				Cfg:                           tt.fields.cfg,
-			}
-			got, err := ms.Register(tt.args.ctx, tt.args.in)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GophKeeperServer.Register() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(len(got.Token), len(tt.want.Token)) {
-				t.Errorf("GophKeeperServer.Register() = %v, want %v", got, tt.want)
-			}
-		})
-	}
+func assertCode(t *testing.T, want codes.Code, err error, msgAndArgs ...any) {
+	t.Helper()
+	assert.Equal(t, want, status.Code(err), msgAndArgs...)
 }
 
-func TestGophKeeperServer_Login(t *testing.T) {
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserLogin", mock.Anything, "test", "test").Return(store.ErrAuthentication)
-	mockStore.On("UserLogin", mock.Anything, "test2", "test").Return(nil)
-	storeKeeper.SetStorage(mockStore)
+func TestRegisterAndLogin(t *testing.T) {
+	client, _ := newTestClient(t)
+	ctx := context.Background()
+	reg, err := client.Register(ctx, &proto.RegisterRequest{Login: "user", Password: "pass", WrappedKey: []byte("key")})
+	require.NoError(t, err)
+	login, err := client.Login(ctx, &proto.LoginRequest{Login: "user", Password: "pass"})
+	require.NoError(t, err)
+	assert.Equal(t, []byte("key"), login.GetWrappedKey())
 
-	type fields struct {
-		UnimplementedGophKeeperServer proto.UnimplementedGophKeeperServer
-		cfg                           configure.Config
+	// Токен после регистрации живет столько же, сколько после входа.
+	for _, token := range []string{reg.GetToken(), login.GetToken()} {
+		claims := &UserClaims{}
+		_, _, err := jwt.NewParser().ParseUnverified(token, claims)
+		require.NoError(t, err)
+		assert.WithinDuration(t, time.Now().Add(3*time.Hour), claims.ExpiresAt.Time, time.Minute)
+		_, err = client.ListFields(withToken(token), &proto.ListFieldsKeepRequest{})
+		assert.NoError(t, err)
 	}
-	type args struct {
-		ctx context.Context
-		in  *proto.LoginRequest
+
+	_, err = client.Register(ctx, &proto.RegisterRequest{Login: "user", Password: "other"})
+	assertCode(t, codes.AlreadyExists, err)
+	for name, req := range map[string]*proto.RegisterRequest{
+		"пустой логин":       {Password: "pass"},
+		"пустой пароль":      {Login: "new"},
+		"длинный логин":      {Login: strings.Repeat("a", 256), Password: "pass"},
+		"управляющий символ": {Login: "a\x00b", Password: "pass"},
+		"пароль длиннее 72":  {Login: "new", Password: strings.Repeat("a", 73)},
+		"ключ длиннее 4 КиБ": {Login: "new", Password: "pass", WrappedKey: make([]byte, 4097)},
+	} {
+		_, err := client.Register(ctx, req)
+		assertCode(t, codes.InvalidArgument, err, name)
 	}
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		want    *proto.LoginResponse
-		wantErr bool
-	}{
-		{
-			name: "Negtive #1",
-			args: args{
-				ctx: context.Background(),
-				in: &proto.LoginRequest{
-					Login:    "test",
-					Password: "test",
-				},
-			},
-			fields: fields{
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-				cfg:                           conf,
-			},
-			want:    &proto.LoginResponse{},
-			wantErr: true,
-		},
-		{
-			name: "Positive #1",
-			args: args{
-				ctx: context.Background(),
-				in: &proto.LoginRequest{
-					Login:    "test2",
-					Password: "test",
-				},
-			},
-			fields: fields{
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-				cfg:                           conf,
-			},
-			want:    &proto.LoginResponse{Token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3MjA3NDM5ODMsIlVzZXJuYW1lIjoidGVzdDIifQ.FW-NqOjZXZluWc9_hNw9D43gq9XJkL5EZAL2V22nDiU"},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms := &GophKeeperServer{
-				UnimplementedGophKeeperServer: tt.fields.UnimplementedGophKeeperServer,
-				Storage:                       storeKeeper,
-				Cfg:                           tt.fields.cfg,
-			}
-			got, err := ms.Login(tt.args.ctx, tt.args.in)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GophKeeperServer.Login() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(len(got.Token), len(tt.want.Token)) {
-				t.Errorf("GophKeeperServer.Login() = %v, want %v", got, tt.want)
-			}
-		})
-	}
+
+	_, errWrong := client.Login(ctx, &proto.LoginRequest{Login: "user", Password: "wrong"})
+	assertCode(t, codes.Unauthenticated, errWrong)
+	_, errMissing := client.Login(ctx, &proto.LoginRequest{Login: "missing", Password: "wrong"})
+	assert.Equal(t, errWrong.Error(), errMissing.Error(), "ответ выдает наличие логина")
+	_, err = client.Login(ctx, &proto.LoginRequest{Login: "user"})
+	assertCode(t, codes.InvalidArgument, err)
 }
 
-func TestGophKeeperServer_AddField(t *testing.T) {
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserLogin", mock.Anything, "test", "test").Return(nil)
-	prot := proto.FieldKeep{Login: "user", Password: "password"}
-	mockStore.On("AddField", mock.Anything, "test", &prot).Return("63636363636636", &prot, true)
-	storeKeeper.SetStorage(mockStore)
-
-	type fields struct {
-		UnimplementedGophKeeperServer proto.UnimplementedGophKeeperServer
-		cfg                           configure.Config
+func TestRegister_Closed(t *testing.T) {
+	storage := &store.StorageContext{}
+	storage.SetStorage(mocks.NewMemoryStore())
+	_, err := storage.UserRegister(context.Background(), "user", "pass", nil)
+	require.NoError(t, err)
+	ms := &GophKeeperServer{Storage: storage, Cfg: conf}
+	ms.Cfg.Registration = configure.RegistrationClosed
+	for _, login := range []string{"user", "new", ""} {
+		_, err := ms.Register(context.Background(), &proto.RegisterRequest{Login: login, Password: "pass"})
+		assert.ErrorIs(t, err, ErrRegistration)
+		assertCode(t, codes.PermissionDenied, err)
 	}
-	type args struct {
-		ctx context.Context
-		in  *proto.AddFieldKeepRequest
-	}
-	tests := []struct {
-		name     string
-		user     string
-		password string
-		fields   fields
-		args     args
-		want     *proto.AddFieldKeepResponse
-		wantErr  bool
-	}{
-		{
-			name:     "Positive test #1",
-			user:     "test",
-			password: "test",
-			fields: fields{
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-				cfg:                           conf,
-			},
-			args: args{
-				ctx: context.Background(),
-				in: &proto.AddFieldKeepRequest{
-					Data: &proto.FieldKeep{
-						Login:    "user",
-						Password: "password",
-					},
-				},
-			},
-			want: &proto.AddFieldKeepResponse{
-				Uuid: "63636363636636",
-				Data: &proto.FieldKeep{
-					Login:    "user",
-					Password: "password",
-				},
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms := &GophKeeperServer{
-				UnimplementedGophKeeperServer: tt.fields.UnimplementedGophKeeperServer,
-				Storage:                       storeKeeper,
-				Cfg:                           tt.fields.cfg,
-			}
-
-			resp, errLogin := ms.Login(tt.args.ctx, &proto.LoginRequest{Login: tt.user, Password: tt.password})
-			if errLogin != nil {
-				t.Errorf("Login error = %v", errLogin)
-			}
-
-			md := metadata.New(map[string]string{"Authorization": resp.Token})
-			ctx := metadata.NewIncomingContext(context.Background(), md)
-
-			got, err := ms.AddField(ctx, tt.args.in)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GophKeeperServer.AddField() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(got.Uuid, tt.want.Uuid) {
-				t.Errorf("GophKeeperServer.AddField() = %v, want %v", got.Uuid, tt.want.Uuid)
-			}
-		})
-	}
+	_, err = ms.Login(context.Background(), &proto.LoginRequest{Login: "user", Password: "pass"})
+	assert.NoError(t, err)
 }
 
-func TestGophKeeperServer_EditField(t *testing.T) {
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserLogin", mock.Anything, "test", "test").Return(nil)
-	prot := proto.FieldKeep{Login: "user", Password: "password1"}
-	mockStore.On("EditField", mock.Anything, "test", "6666", &prot).Return(&prot, true)
-	storeKeeper.SetStorage(mockStore)
-
-	type fields struct {
-		UnimplementedGophKeeperServer proto.UnimplementedGophKeeperServer
-		cfg                           configure.Config
+func TestSetKey(t *testing.T) {
+	client, _ := newTestClient(t)
+	ctx := register(t, client, "user")
+	_, err := client.SetKey(ctx, &proto.SetKeyRequest{WrappedKey: []byte("one")})
+	require.NoError(t, err)
+	_, err = client.SetKey(ctx, &proto.SetKeyRequest{WrappedKey: []byte("two")})
+	assertCode(t, codes.Aborted, err)
+	_, err = client.SetKey(ctx, &proto.SetKeyRequest{OldWrappedKey: []byte("one"), WrappedKey: make([]byte, 4096)})
+	require.NoError(t, err)
+	for _, key := range [][]byte{nil, make([]byte, 4097)} {
+		_, err = client.SetKey(ctx, &proto.SetKeyRequest{WrappedKey: key})
+		assertCode(t, codes.InvalidArgument, err)
 	}
-	type args struct {
-		ctx context.Context
-		in  *proto.EditFieldKeepRequest
-	}
-	tests := []struct {
-		name     string
-		user     string
-		password string
-		fields   fields
-		args     args
-		want     *proto.EditFieldKeepResponse
-		wantErr  bool
-	}{
-		{
-			name:     "Positive test #1",
-			user:     "test",
-			password: "test",
-			fields: fields{
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-				cfg:                           conf,
-			},
-			args: args{
-				ctx: context.Background(),
-				in: &proto.EditFieldKeepRequest{
-					Uuid: "6666",
-					Data: &proto.FieldKeep{
-						Login:    "user",
-						Password: "password1",
-					},
-				},
-			},
-			want: &proto.EditFieldKeepResponse{
-				Data: &proto.FieldKeep{
-					Login:    "user",
-					Password: "password1",
-				},
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms := &GophKeeperServer{
-				UnimplementedGophKeeperServer: tt.fields.UnimplementedGophKeeperServer,
-				Storage:                       storeKeeper,
-				Cfg:                           tt.fields.cfg,
-			}
-
-			resp, errLogin := ms.Login(tt.args.ctx, &proto.LoginRequest{Login: tt.user, Password: tt.password})
-			if errLogin != nil {
-				t.Errorf("Login error = %v", errLogin)
-			}
-
-			md := metadata.New(map[string]string{"Authorization": resp.Token})
-			ctx := metadata.NewIncomingContext(context.Background(), md)
-
-			got, err := ms.EditField(ctx, tt.args.in)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GophKeeperServer.EditField() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(got.Data.GetPassword(), tt.want.Data.GetPassword()) {
-				t.Errorf("GophKeeperServer.EditField() = %v, want %v", got.Data.GetPassword(), tt.want.Data.GetPassword())
-			}
-		})
-	}
+	_, err = client.SetKey(context.Background(), &proto.SetKeyRequest{WrappedKey: []byte("x")})
+	assertCode(t, codes.Unauthenticated, err)
 }
 
-func TestGophKeeperServer_DelField(t *testing.T) {
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserLogin", mock.Anything, "test", "test").Return(nil)
-	mockStore.On("DelField", mock.Anything, "test", "6666").Return("6666", true)
-	storeKeeper.SetStorage(mockStore)
+func TestFields(t *testing.T) {
+	client, _ := newTestClient(t)
+	owner, other := register(t, client, "owner"), register(t, client, "other")
+	data := &proto.FieldKeep{Name: "n"}
+	id := uuid.New().String()
 
-	type fields struct {
-		UnimplementedGophKeeperServer proto.UnimplementedGophKeeperServer
-		cfg                           configure.Config
-	}
-	type args struct {
-		ctx context.Context
-		in  *proto.DeleteFieldKeepRequest
-	}
-	tests := []struct {
-		name     string
-		user     string
-		password string
-		fields   fields
-		args     args
-		want     *proto.DeleteFieldKeepResponse
-		wantErr  bool
-	}{
-		{
-			name:     "Positive test #1",
-			user:     "test",
-			password: "test",
-			fields: fields{
-				cfg:                           conf,
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-			},
-			args: args{
-				ctx: context.Background(),
-				in: &proto.DeleteFieldKeepRequest{
-					Uuid: "6666",
-				},
-			},
-			want:    &proto.DeleteFieldKeepResponse{Uuid: "6666"},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms := &GophKeeperServer{
-				UnimplementedGophKeeperServer: tt.fields.UnimplementedGophKeeperServer,
-				Storage:                       storeKeeper,
-				Cfg:                           tt.fields.cfg,
-			}
-			resp, errLogin := ms.Login(tt.args.ctx, &proto.LoginRequest{Login: tt.user, Password: tt.password})
-			if errLogin != nil {
-				t.Errorf("Login error = %v", errLogin)
-			}
+	added, err := client.AddField(owner, &proto.AddFieldKeepRequest{Uuid: id, Data: data})
+	require.NoError(t, err)
+	assert.Equal(t, id, added.GetUuid())
+	assert.EqualValues(t, 1, added.GetVersion())
+	generated, err := client.AddField(owner, &proto.AddFieldKeepRequest{Data: data})
+	require.NoError(t, err)
+	assert.True(t, isFileID(generated.GetUuid()))
 
-			md := metadata.New(map[string]string{"Authorization": resp.Token})
-			ctx := metadata.NewIncomingContext(context.Background(), md)
-
-			got, err := ms.DelField(ctx, tt.args.in)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GophKeeperServer.DelField() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(got.Uuid, tt.want.Uuid) {
-				t.Errorf("GophKeeperServer.DelField() = %v, want %v", got, tt.want)
-			}
-		})
+	_, errOwn := client.AddField(owner, &proto.AddFieldKeepRequest{Uuid: id, Data: data})
+	assertCode(t, codes.AlreadyExists, errOwn)
+	_, errForeign := client.AddField(other, &proto.AddFieldKeepRequest{Uuid: id, Data: data})
+	assert.Equal(t, errOwn.Error(), errForeign.Error(), "ответ выдает владельца")
+	for _, bad := range []string{"x", strings.ToUpper(id) + "A", "{" + id + "}", "urn:uuid:" + id, "../../etc"} {
+		_, err = client.AddField(owner, &proto.AddFieldKeepRequest{Uuid: bad, Data: data})
+		assertCode(t, codes.InvalidArgument, err, bad)
 	}
+	for _, bad := range []*proto.FieldKeep{nil, {Data: "a\x00"}} {
+		_, err = client.AddField(owner, &proto.AddFieldKeepRequest{Data: bad})
+		assertCode(t, codes.InvalidArgument, err)
+		_, err = client.EditField(owner, &proto.EditFieldKeepRequest{Uuid: id, Data: bad})
+		assertCode(t, codes.InvalidArgument, err)
+	}
+
+	edited, err := client.EditField(owner, &proto.EditFieldKeepRequest{Uuid: id, Data: &proto.FieldKeep{Name: "2"}, BaseVersion: 1})
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, edited.GetVersion())
+	assert.Equal(t, "2", edited.GetData().GetName())
+	_, err = client.EditField(owner, &proto.EditFieldKeepRequest{Uuid: id, Data: data, BaseVersion: 1})
+	assertCode(t, codes.Aborted, err)
+	_, err = client.EditField(other, &proto.EditFieldKeepRequest{Uuid: id, Data: data})
+	assertCode(t, codes.NotFound, err)
+	_, err = client.EditField(owner, &proto.EditFieldKeepRequest{Uuid: uuid.New().String(), Data: data})
+	assertCode(t, codes.NotFound, err)
+
+	list, err := client.ListFields(owner, &proto.ListFieldsKeepRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int64{id: 2, generated.GetUuid(): 1}, list.GetVersions())
+	assert.Equal(t, map[string]int64{id: 0, generated.GetUuid(): 0}, list.GetFileVersions())
+
+	_, err = client.DelField(other, &proto.DeleteFieldKeepRequest{Uuid: id})
+	assertCode(t, codes.NotFound, err)
+	_, err = client.DelField(owner, &proto.DeleteFieldKeepRequest{Uuid: id, BaseVersion: 1})
+	assertCode(t, codes.Aborted, err)
+	deleted, err := client.DelField(owner, &proto.DeleteFieldKeepRequest{Uuid: id, BaseVersion: 2})
+	require.NoError(t, err)
+	assert.Equal(t, id, deleted.GetUuid())
+	_, err = client.DelField(owner, &proto.DeleteFieldKeepRequest{Uuid: id})
+	assertCode(t, codes.NotFound, err)
+	list, err = client.ListFields(owner, &proto.ListFieldsKeepRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{id}, list.GetDeleted())
+	assert.NotContains(t, list.GetData(), id)
+	list, err = client.ListFields(other, &proto.ListFieldsKeepRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, list.GetDeleted())
+	for _, ctx := range []context.Context{owner, other} {
+		_, err = client.AddField(ctx, &proto.AddFieldKeepRequest{Uuid: id, Data: data})
+		assertCode(t, codes.AlreadyExists, err, "UUID удаленной записи использован повторно")
+	}
+	_, err = client.DelField(owner, &proto.DeleteFieldKeepRequest{Uuid: "x"})
+	assertCode(t, codes.InvalidArgument, err)
 }
 
-func TestGophKeeperServer_ListFields(t *testing.T) {
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserLogin", mock.Anything, "test", "test").Return(nil)
-	field := proto.FieldKeep{
-		Login:    "user",
-		Password: "password",
-	}
-	resp := &proto.ListFielsdKeepResponse{
-		Data: make(map[string]*proto.FieldKeep),
-	}
-
-	resp.Data["6666"] = &field
-	mockStore.On("ListFields", mock.Anything, "test").Return(resp, true)
-	storeKeeper.SetStorage(mockStore)
-
-	type fields struct {
-		UnimplementedGophKeeperServer proto.UnimplementedGophKeeperServer
-		cfg                           configure.Config
-	}
-	type args struct {
-		ctx context.Context
-		in1 *proto.ListFieldsKeepRequest
-	}
-	tests := []struct {
-		name     string
-		user     string
-		password string
-		fields   fields
-		args     args
-		want     *proto.ListFielsdKeepResponse
-		wantErr  bool
-	}{
-		{
-			name:     "Positive test #1",
-			user:     "test",
-			password: "test",
-			fields: fields{
-				cfg:                           conf,
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-			},
-			args: args{
-				ctx: context.Background(),
-				in1: &proto.ListFieldsKeepRequest{},
-			},
-			want:    resp,
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms := &GophKeeperServer{
-				UnimplementedGophKeeperServer: tt.fields.UnimplementedGophKeeperServer,
-				Storage:                       storeKeeper,
-				Cfg:                           tt.fields.cfg,
-			}
-
-			resp, errLogin := ms.Login(tt.args.ctx, &proto.LoginRequest{Login: tt.user, Password: tt.password})
-			if errLogin != nil {
-				t.Errorf("Login error = %v", errLogin)
-			}
-
-			md := metadata.New(map[string]string{"Authorization": resp.Token})
-			ctx := metadata.NewIncomingContext(context.Background(), md)
-
-			got, err := ms.ListFields(ctx, tt.args.in1)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GophKeeperServer.ListFields() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-
-			if !reflect.DeepEqual(got.GetData(), tt.want.GetData()) {
-				t.Errorf("GophKeeperServer.ListFields() = %v, want %v", got, tt.want)
-			}
-		})
-	}
+// Внутренние ошибки не раскрываются клиенту.
+func TestInternalError(t *testing.T) {
+	client, workPath := newTestClient(t)
+	ctx := register(t, client, "user")
+	field, err := client.AddField(ctx, &proto.AddFieldKeepRequest{Data: &proto.FieldKeep{FileName: "f"}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(workPath, nil, 0o600)) // файл вместо директории
+	err = upload(ctx, t, client, field.GetUuid(), "data")
+	assertCode(t, codes.Internal, err)
+	assert.Equal(t, "internal error", status.Convert(err).Message())
 }
 
-func TestGophKeeperServer_checkToken(t *testing.T) {
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserLogin", mock.Anything, "test", "test").Return(nil)
-	mockStore.On("UserLogin", mock.Anything, "test", "test2").Return(store.ErrAuthentication)
-	storeKeeper.SetStorage(mockStore)
+func TestTokenRevoked(t *testing.T) {
+	db := mocks.NewMemoryStore()
+	storage := &store.StorageContext{StorageInterface: db}
+	ms := &GophKeeperServer{Storage: storage, Cfg: conf}
+	resp, err := ms.Register(context.Background(), &proto.RegisterRequest{Login: "user", Password: "pass"})
+	require.NoError(t, err)
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("Authorization", "Bearer "+resp.GetToken()))
+	_, err = ms.ListFields(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.SetPassword(context.Background(), "user", "new"))
+	_, err = ms.ListFields(ctx, nil)
+	assert.ErrorIs(t, err, ErrNotValidToken)
+	require.NoError(t, db.DeleteUser(context.Background(), "user", func(string) error { return nil }))
+	_, err = ms.ListFields(ctx, nil)
+	assert.ErrorIs(t, err, ErrNotValidToken)
+}
 
-	type fields struct {
-		UnimplementedGophKeeperServer proto.UnimplementedGophKeeperServer
-		cfg                           configure.Config
+func TestLogin_Limit(t *testing.T) {
+	client, _ := newTestClient(t)
+	register(t, client, "user")
+	register(t, client, "second")
+	login := func(ctx context.Context, user string, password string) error {
+		_, err := client.Login(ctx, &proto.LoginRequest{Login: user, Password: password})
+		return err
 	}
-	type args struct {
-		ctx context.Context
+	for range 5 {
+		assertCode(t, codes.Unauthenticated, login(context.Background(), "user", "wrong"))
 	}
-	tests := []struct {
-		name     string
-		user     string
-		password string
-		fields   fields
-		args     args
-		want     *UserClaims
-		wantErr  bool
-	}{
-		{
-			name:     "Positive test #1",
-			user:     "test",
-			password: "test",
-			fields: fields{
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-				cfg:                           conf,
-			},
-			args: args{ctx: context.Background()},
-			want: &UserClaims{
-				Username: "test",
-			},
-			wantErr: false,
-		},
-		{
-			name:     "Negative test #1",
-			user:     "test",
-			password: "test2",
-			fields: fields{
-				UnimplementedGophKeeperServer: proto.UnimplementedGophKeeperServer{},
-				cfg:                           conf,
-			},
-			args:    args{ctx: context.Background()},
-			want:    &UserClaims{},
-			wantErr: true,
-		},
+	// Подмена заголовков при прямом подключении не обходит ограничение.
+	for i, value := range []string{"8.8.8.8", "guess 8.8.8.8"} {
+		ctx := metadata.AppendToOutgoingContext(context.Background(), "x-forwarded-for", value, "x-gophkeeper-client", value)
+		err := login(ctx, "user", "test")
+		assertCode(t, codes.ResourceExhausted, err, i)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms := &GophKeeperServer{
-				UnimplementedGophKeeperServer: tt.fields.UnimplementedGophKeeperServer,
-				Storage:                       storeKeeper,
-				Cfg:                           tt.fields.cfg,
-			}
+	assert.NoError(t, login(context.Background(), "second", "test"))
+}
 
-			resp, _ := ms.Login(tt.args.ctx, &proto.LoginRequest{Login: tt.user, Password: tt.password})
+func TestUpload_Limit(t *testing.T) {
+	client, workPath := newTestClientConfig(t, func(cfg *configure.Config) { cfg.MaxFileSize = 10 })
+	ctx := register(t, client, "user")
+	field, err := client.AddField(ctx, &proto.AddFieldKeepRequest{Data: &proto.FieldKeep{FileName: "f"}})
+	require.NoError(t, err)
+	id := field.GetUuid()
+	require.NoError(t, upload(ctx, t, client, id, "12345", "67890"))
+	assertCode(t, codes.ResourceExhausted, upload(ctx, t, client, id, "12345", "67890", "1"))
 
-			md := metadata.New(map[string]string{"Authorization": resp.Token})
-			ctx := metadata.NewIncomingContext(context.Background(), md)
+	got, err := download(ctx, t, client, id)
+	require.NoError(t, err)
+	assert.Equal(t, "1234567890", got)
+	entries, err := os.ReadDir(workPath)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "остался временный файл")
+}
 
-			got, err := ms.checkToken(ctx)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GophKeeperServer.checkToken() error = %v, wantErr %v", err, tt.wantErr)
+func TestUpload_Versions(t *testing.T) {
+	client, workPath := newTestClient(t)
+	ctx := register(t, client, "user")
+	field, err := client.AddField(ctx, &proto.AddFieldKeepRequest{Data: &proto.FieldKeep{FileName: "f"}})
+	require.NoError(t, err)
+	id := field.GetUuid()
+	send := func(text string) int64 {
+		stream, err := client.Upload(ctx)
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&proto.FileUploadRequest{Uuid: id, Chunk: []byte(text)}))
+		resp, err := stream.CloseAndRecv()
+		require.NoError(t, err)
+		assert.EqualValues(t, len(text), resp.GetSize())
+		return resp.GetFileVersion()
+	}
+	fileVersion := func() int64 {
+		list, err := client.ListFields(ctx, &proto.ListFieldsKeepRequest{})
+		require.NoError(t, err)
+		return list.GetFileVersions()[id]
+	}
+	assert.EqualValues(t, 1, send("a"))
+	assert.EqualValues(t, 2, send("b"))
+	assert.EqualValues(t, 2, fileVersion())
+
+	_, err = client.EditField(ctx, &proto.EditFieldKeepRequest{Uuid: id, Data: &proto.FieldKeep{}})
+	require.NoError(t, err)
+	assert.Zero(t, fileVersion())
+	assert.NoFileExists(t, filepath.Join(workPath, id))
+	_, err = download(ctx, t, client, id)
+	assertCode(t, codes.NotFound, err)
+	assert.EqualValues(t, 3, send("c"))
+}
+
+func TestUpload_Concurrent(t *testing.T) {
+	client, workPath := newTestClient(t)
+	ctx := register(t, client, "user")
+	field, err := client.AddField(ctx, &proto.AddFieldKeepRequest{Data: &proto.FieldKeep{FileName: "f"}})
+	require.NoError(t, err)
+	id := field.GetUuid()
+
+	const uploads = 8
+	var mu sync.Mutex
+	texts := map[int64]string{}
+	var wg sync.WaitGroup
+	for i := range uploads {
+		wg.Go(func() {
+			chunk := strings.Repeat(string(rune('a'+i)), 50_000)
+			stream, err := client.Upload(ctx)
+			if !assert.NoError(t, err) {
 				return
 			}
-			if !reflect.DeepEqual(got.Username, tt.want.Username) {
-				t.Errorf("GophKeeperServer.checkToken() = %v, want %v", got, tt.want)
+			for range 5 {
+				assert.NoError(t, stream.Send(&proto.FileUploadRequest{Uuid: id, Chunk: []byte(chunk)}))
+			}
+			resp, err := stream.CloseAndRecv()
+			if assert.NoError(t, err) {
+				mu.Lock()
+				defer mu.Unlock()
+				texts[resp.GetFileVersion()] = strings.Repeat(chunk, 5)
 			}
 		})
 	}
+	wg.Wait()
+	require.Len(t, texts, uploads)
+	got, err := download(ctx, t, client, id)
+	require.NoError(t, err)
+	assert.True(t, got == texts[uploads], "содержимое не соответствует последней версии")
+	entries, err := os.ReadDir(workPath)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1)
 }
 
 // newTestClient запускает сервер с хранилищем в памяти.
 func newTestClient(t *testing.T) (client proto.GophKeeperClient, workPath string) {
 	t.Helper()
+	return newTestClientConfig(t, func(*configure.Config) {})
+}
+
+func newTestClientConfig(t *testing.T, change func(cfg *configure.Config)) (client proto.GophKeeperClient, workPath string) {
+	t.Helper()
 	// Каталог вложен в другой, чтобы проверять выход за его пределы.
 	workPath = filepath.Join(t.TempDir(), "data")
 	storage := &store.StorageContext{}
 	storage.SetStorage(mocks.NewMemoryStore())
+	cfg := configure.Config{WorkPath: workPath, SecretKey: conf.SecretKey}
+	change(&cfg)
 	server := grpc.NewServer()
 	proto.RegisterGophKeeperServer(server, &GophKeeperServer{
 		Storage: storage,
-		Cfg:     configure.Config{WorkPath: workPath, SecretKey: conf.SecretKey},
+		Cfg:     cfg,
 	})
 	listen, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -587,7 +349,11 @@ func register(t *testing.T, client proto.GophKeeperClient, login string) context
 	t.Helper()
 	resp, err := client.Register(context.Background(), &proto.RegisterRequest{Login: login, Password: "test"})
 	require.NoError(t, err)
-	return metadata.AppendToOutgoingContext(context.Background(), "Authorization", resp.GetToken())
+	return withToken(resp.GetToken())
+}
+
+func withToken(token string) context.Context {
+	return metadata.AppendToOutgoingContext(context.Background(), "Authorization", token)
 }
 
 func upload(ctx context.Context, t *testing.T, client proto.GophKeeperClient, id string, chunks ...string) error {
@@ -637,9 +403,10 @@ func TestGophKeeperServer_Files(t *testing.T) {
 	assert.Equal(t, chunk+"end", got)
 
 	_, err = download(other, t, client, id)
-	assert.Error(t, err)
-	assert.Error(t, upload(other, t, client, id, "hacked"))
-	assert.Error(t, upload(owner, t, client, id), "загрузка без сообщений")
+	assertCode(t, codes.NotFound, err)
+	assertCode(t, codes.NotFound, upload(other, t, client, id, "hacked"))
+	assertCode(t, codes.InvalidArgument, upload(owner, t, client, id), "загрузка без сообщений")
+	assertCode(t, codes.Unauthenticated, upload(context.Background(), t, client, id, "hacked"))
 
 	// Прерванная загрузка не меняет сохраненный файл.
 	ctx, cancel := context.WithCancel(owner)

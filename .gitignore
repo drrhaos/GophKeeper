@@ -27,7 +27,7 @@ go.work
 go.work.sum
 .env
 
-# Сертификаты и приватные ключи (см. tools/gen_certs.sh)
+# Сертификаты, приватные ключи и данные сервера
 cmd/server/certs/
 *.key
 /data/
