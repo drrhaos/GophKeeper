@@ -89,3 +89,8 @@ func RequestLogger(h http.Handler) http.Handler {
 
 	return http.HandlerFunc(logFn)
 }
+
+// Disable отключает вывод журнала.
+func Disable() {
+	Log = zap.NewNop()
+}

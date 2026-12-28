@@ -80,6 +80,14 @@
             "in": "path",
             "required": true,
             "type": "string"
+          },
+          {
+            "name": "baseVersion",
+            "description": "См. EditFieldKeepRequest.base_version.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "int64"
           }
         ],
         "tags": [
@@ -174,6 +182,43 @@
         ]
       }
     },
+    "/api/key": {
+      "put": {
+        "operationId": "GophKeeper_SetKey",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/gophkeeperSetKeyResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/gophkeeperSetKeyRequest"
+            }
+          }
+        ],
+        "tags": [
+          "GophKeeper"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/list": {
       "get": {
         "operationId": "GophKeeper_ListFields",
@@ -181,7 +226,7 @@
           "200": {
             "description": "A successful response.",
             "schema": {
-              "$ref": "#/definitions/gophkeeperListFielsdKeepResponse"
+              "$ref": "#/definitions/gophkeeperListFieldsKeepResponse"
             }
           },
           "default": {
@@ -315,6 +360,10 @@
       "properties": {
         "data": {
           "$ref": "#/definitions/gophkeeperFieldKeep"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "UUID, созданный клиентом. Если пуст, его создает сервер.\nЕсли запись с таким UUID уже есть или была удалена, возвращается ALREADY_EXISTS."
         }
       }
     },
@@ -329,6 +378,10 @@
         },
         "error": {
           "type": "string"
+        },
+        "version": {
+          "type": "string",
+          "format": "int64"
         }
       }
     },
@@ -351,6 +404,11 @@
         },
         "data": {
           "$ref": "#/definitions/gophkeeperFieldKeep"
+        },
+        "baseVersion": {
+          "type": "string",
+          "format": "int64",
+          "description": "Версия, на основе которой сделана правка. Если на сервере другая версия,\nвозвращается ABORTED. 0 отключает проверку."
         }
       }
     },
@@ -362,6 +420,10 @@
         },
         "error": {
           "type": "string"
+        },
+        "version": {
+          "type": "string",
+          "format": "int64"
         }
       }
     },
@@ -425,10 +487,14 @@
         "size": {
           "type": "integer",
           "format": "int64"
+        },
+        "fileVersion": {
+          "type": "string",
+          "format": "int64"
         }
       }
     },
-    "gophkeeperListFielsdKeepResponse": {
+    "gophkeeperListFieldsKeepResponse": {
       "type": "object",
       "properties": {
         "data": {
@@ -439,6 +505,29 @@
         },
         "error": {
           "type": "string"
+        },
+        "versions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "format": "int64"
+          },
+          "description": "Версии записей: начинаются с 1 и растут при каждой правке."
+        },
+        "fileVersions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "format": "int64"
+          },
+          "description": "Версии файлов: растут при каждой загрузке, 0 - файла нет."
+        },
+        "deleted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "UUID удаленных записей пользователя. Если записи нет ни в data, ни здесь,\nсервер ее потерял (например, восстановлен из старой копии), и клиент\nотправляет ее снова."
         }
       }
     },
@@ -461,6 +550,11 @@
         },
         "error": {
           "type": "string"
+        },
+        "wrappedKey": {
+          "type": "string",
+          "format": "byte",
+          "description": "Пусто, если пользователь создан через REST и ключ еще не задан."
         }
       }
     },
@@ -472,6 +566,11 @@
         },
         "password": {
           "type": "string"
+        },
+        "wrappedKey": {
+          "type": "string",
+          "format": "byte",
+          "description": "Ключ данных, зашифрованный секретом пользователя. Сервер его не читает."
         }
       }
     },
@@ -485,6 +584,23 @@
           "type": "string"
         }
       }
+    },
+    "gophkeeperSetKeyRequest": {
+      "type": "object",
+      "properties": {
+        "oldWrappedKey": {
+          "type": "string",
+          "format": "byte",
+          "description": "Текущее значение на сервере. При несовпадении возвращается ABORTED."
+        },
+        "wrappedKey": {
+          "type": "string",
+          "format": "byte"
+        }
+      }
+    },
+    "gophkeeperSetKeyResponse": {
+      "type": "object"
     },
     "protobufAny": {
       "type": "object",

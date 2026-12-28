@@ -3,7 +3,39 @@ package grpcmode
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
+
+	"gophkeeper/internal/logger"
+
+	"go.uber.org/zap"
 )
+
+const (
+	uploadPrefix = ".upload-"
+	staleUpload  = 24 * time.Hour
+)
+
+// RemoveStaleUploads удаляет временные файлы, оставшиеся после аварийной остановки.
+// Свежие файлы не трогает: их может записывать другой процесс.
+func RemoveStaleUploads(path string) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		logger.Log.Warn("Не удалось прочитать рабочую директорию", zap.Error(err))
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), uploadPrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || time.Since(info.ModTime()) < staleUpload {
+			continue
+		}
+		if err := os.Remove(filepath.Join(path, entry.Name())); err != nil {
+			logger.Log.Warn("Не удалось удалить временный файл", zap.Error(err))
+		}
+	}
+}
 
 // File записывает данные во временный файл и заменяет им целевой только после Commit,
 // поэтому прерванная загрузка не портит ранее сохраненный файл.
@@ -22,7 +54,7 @@ func (f *File) SetFile(fileName, path string) error {
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(path, ".upload-*")
+	file, err := os.CreateTemp(path, uploadPrefix+"*")
 	if err != nil {
 		return err
 	}
@@ -38,6 +70,15 @@ func (f *File) Write(chunk []byte) error {
 	}
 	_, err := f.OutputFile.Write(chunk)
 	return err
+}
+
+// Sync сбрасывает данные на диск, чтобы после сбоя питания под целевым именем не
+// оказался пустой файл.
+func (f *File) Sync() error {
+	if f.OutputFile == nil {
+		return os.ErrInvalid
+	}
+	return f.OutputFile.Sync()
 }
 
 // Commit сохраняет записанные данные под целевым именем

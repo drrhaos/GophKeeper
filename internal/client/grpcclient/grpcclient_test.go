@@ -4,149 +4,231 @@ package grpcclient
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
-	cClient "gophkeeper/internal/client/configure"
-	cServer "gophkeeper/internal/server/configure"
-	"gophkeeper/internal/server/grpcmode"
-	"gophkeeper/internal/store"
-	"gophkeeper/internal/store/mocks"
-	"gophkeeper/internal/testcert"
+	"gophkeeper/internal/client/fakeserver"
+	"gophkeeper/internal/client/keeper"
 	"gophkeeper/pkg/proto"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-// startServer запускает TLS сервер с хранилищем в памяти.
-func startServer(t *testing.T) (cfg cClient.Config, workPath string) {
+func newClient(t *testing.T, cfg Config) *Client {
 	t.Helper()
-	certFile, keyFile := testcert.Write(t)
-	creds, err := credentials.NewServerTLSFromFile(certFile, keyFile)
+	client, err := New(cfg)
 	require.NoError(t, err)
-
-	storage := &store.StorageContext{}
-	storage.SetStorage(mocks.NewMemoryStore())
-	workPath = t.TempDir()
-	server := grpc.NewServer(grpc.Creds(creds))
-	proto.RegisterGophKeeperServer(server, &grpcmode.GophKeeperServer{
-		Storage: storage,
-		Cfg:     cServer.Config{WorkPath: workPath, SecretKey: "0123456789abcdef0123456789abcdef"},
-	})
-
-	listen, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	go func() { _ = server.Serve(listen) }()
-	t.Cleanup(server.Stop)
-
-	return cClient.Config{Address: listen.Addr().String(), CAFile: certFile, Secret: "test"}, workPath
+	t.Cleanup(func() { _ = client.Close() })
+	return client
 }
 
-func addField(t *testing.T, client *GRPCClient, field *proto.FieldKeep) string {
-	t.Helper()
-	res, err := client.AddField(&proto.AddFieldKeepRequest{Data: field})
-	require.NoError(t, err)
-	return res.GetUuid()
+func pinned(server *fakeserver.Server, cert *fakeserver.Cert) Config {
+	return Config{Address: server.Address, Fingerprint: fingerprint(cert.Leaf)}
 }
 
-func TestRegisterAndLogin(t *testing.T) {
-	cfg, _ := startServer(t)
+func TestTrust(t *testing.T) {
+	ca := fakeserver.NewCert(t, fakeserver.CertOptions{Host: "ca", IsCA: true})
+	self := fakeserver.NewCert(t, fakeserver.CertOptions{})
+	other := fakeserver.NewCert(t, fakeserver.CertOptions{})
+	expired := fakeserver.NewCert(t, fakeserver.CertOptions{Expired: true, Host: "other.example"})
+	signed := fakeserver.NewCert(t, fakeserver.CertOptions{CA: ca})
+	wrongHost := fakeserver.NewCert(t, fakeserver.CertOptions{CA: ca, Host: "localhost"})
+	signedExpired := fakeserver.NewCert(t, fakeserver.CertOptions{CA: ca, Expired: true})
 
-	reg, err := Reg(cfg, "user", "pass")
-	require.NoError(t, err)
-	id := addField(t, reg, &proto.FieldKeep{Name: "bank", Password: "hunter2"})
-
-	_, err = Reg(cfg, "user", "pass")
-	assert.Error(t, err)
-	_, err = Reg(cfg, "", "")
-	assert.Error(t, err)
-	_, err = Connect(cfg, "user", "wrong")
-	assert.Error(t, err)
-
-	client, err := Connect(cfg, "user", "pass")
-	require.NoError(t, err)
-	list, err := client.GetListFields()
-	require.NoError(t, err)
-	assert.Equal(t, "hunter2", list.GetData()[id].GetPassword())
-	assert.Equal(t, "bank", list.GetData()[id].GetName())
-}
-
-func TestConnect_EmptySecret(t *testing.T) {
-	cfg, _ := startServer(t)
-	cfg.Secret = ""
-	_, err := Reg(cfg, "user", "pass")
-	assert.Error(t, err)
-}
-
-func TestGetListFields_WrongSecret(t *testing.T) {
-	cfg, _ := startServer(t)
-	client, err := Reg(cfg, "user", "pass")
-	require.NoError(t, err)
-	addField(t, client, &proto.FieldKeep{Password: "hunter2"})
-
-	cfg.Secret = "other"
-	client, err = Connect(cfg, "user", "pass")
-	require.NoError(t, err)
-	list, err := client.GetListFields()
-	assert.Error(t, err)
-	assert.Empty(t, list.GetData())
-}
-
-func TestSaveAndDeleteField(t *testing.T) {
-	cfg, _ := startServer(t)
-	client, err := Reg(cfg, "user", "pass")
-	require.NoError(t, err)
-	id := addField(t, client, &proto.FieldKeep{})
-
-	res, err := client.SaveField(&proto.EditFieldKeepRequest{Uuid: id, Data: &proto.FieldKeep{CardDate: "12/30"}})
-	require.NoError(t, err)
-	assert.Equal(t, "12/30", res.GetData().GetCardDate())
-
-	_, err = client.DelField(&proto.DeleteFieldKeepRequest{Uuid: id})
-	require.NoError(t, err)
-	_, err = client.DelField(&proto.DeleteFieldKeepRequest{Uuid: id})
-	assert.Error(t, err)
-}
-
-func TestUploadDownload(t *testing.T) {
-	cfg, workPath := startServer(t)
-	client, err := Reg(cfg, "user", "pass")
-	require.NoError(t, err)
-	id := addField(t, client, &proto.FieldKeep{FileName: "src.bin"})
-
-	dir := t.TempDir()
-	src, dst := filepath.Join(dir, "src.bin"), filepath.Join(dir, "dst.bin")
-	for _, size := range []int{0, 1500, 300_000} {
-		want := bytes.Repeat([]byte("a"), size)
-		require.NoError(t, os.WriteFile(src, want, 0o600))
-		require.NoError(t, client.Upload(context.Background(), id, src))
-
-		stored, err := os.ReadFile(filepath.Join(workPath, id))
-		require.NoError(t, err)
-		assert.NotContains(t, string(stored), "aaaaaaaa", "файл хранится в открытом виде")
-
-		require.NoError(t, client.Download(context.Background(), id, dst))
-		got, err := os.ReadFile(dst)
-		require.NoError(t, err)
-		assert.True(t, bytes.Equal(want, got), "size %d, got %d", size, len(got))
+	tests := []struct {
+		name string
+		cert *fakeserver.Cert
+		ca   []byte
+		pin  *fakeserver.Cert
+		ok   bool
+	}{
+		{name: "неизвестный", cert: self},
+		{name: "сохраненный отпечаток", cert: self, pin: self, ok: true},
+		{name: "сертификат сменился", cert: self, pin: other},
+		{name: "просроченный с отпечатком и чужим именем", cert: expired, pin: expired, ok: true},
+		{name: "просроченный", cert: expired, ca: expired.PEM},
+		{name: "самоподписанный в файле CA", cert: self, ca: self.PEM, ok: true},
+		{name: "CA и верное имя", cert: signed, ca: ca.PEM, ok: true},
+		{name: "CA и чужое имя", cert: wrongHost, ca: ca.PEM},
+		{name: "CA и просроченный", cert: signedExpired, ca: ca.PEM},
+		{name: "подписан CA, но сохранен другой отпечаток", cert: signed, ca: ca.PEM, pin: other},
+		{name: "без файла CA", cert: signed},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := fakeserver.Start(t, tt.cert)
+			server.AddUser("user", "pass")
+			cfg := Config{Address: server.Address, CA: tt.ca}
+			if tt.pin != nil {
+				cfg.Fingerprint = strings.ToLower(fingerprint(tt.pin.Leaf))
+			}
+			client := newClient(t, cfg)
 
-	// Чужая запись недоступна, а существующий файл не портится.
-	other, err := Reg(cfg, "other", "pass")
-	require.NoError(t, err)
-	assert.Error(t, other.Upload(context.Background(), id, src))
-	require.NoError(t, os.WriteFile(dst, []byte("keep"), 0o600))
-	assert.Error(t, other.Download(context.Background(), id, dst))
-	got, err := os.ReadFile(dst)
-	require.NoError(t, err)
-	assert.Equal(t, "keep", string(got))
+			start := time.Now()
+			_, err := client.Login(context.Background(), "user", "pass")
+			if tt.ok {
+				require.NoError(t, err)
+				return
+			}
+			var untrusted *keeper.UntrustedCertError
+			require.ErrorAs(t, err, &untrusted)
+			assert.Less(t, time.Since(start), 2*time.Second)
+			assert.Equal(t, fingerprint(tt.cert.Leaf), untrusted.Fingerprint)
+			assert.Len(t, untrusted.Fingerprint, 32*3-1)
+			assert.Contains(t, untrusted.Subject, "gophkeeper test")
+			assert.True(t, tt.cert.Leaf.NotAfter.Equal(untrusted.NotAfter))
+			if tt.pin != nil {
+				assert.Equal(t, fingerprint(tt.pin.Leaf), untrusted.Previous)
+			} else {
+				assert.Empty(t, untrusted.Previous)
+			}
+			assert.Zero(t, server.Calls("Login"), "учетные данные не должны отправляться")
+		})
+	}
+}
 
-	left, err := filepath.Glob(filepath.Join(dir, ".gophkeeper-*"))
+func TestNew_Invalid(t *testing.T) {
+	for _, cfg := range []Config{
+		{Address: ""},
+		{Address: "example.com"},
+		{Address: ":8080"},
+		{Address: "example.com:1", Fingerprint: "AB:CD"},
+		{Address: "example.com:1", Fingerprint: "zz"},
+		{Address: "example.com:1", CA: []byte("не сертификат")},
+	} {
+		_, err := New(cfg)
+		assert.Error(t, err, "%+v", cfg)
+	}
+}
+
+func TestErrors(t *testing.T) {
+	cert := fakeserver.NewCert(t, fakeserver.CertOptions{})
+	server := fakeserver.Start(t, cert)
+	client := newClient(t, pinned(server, cert))
+	ctx := context.Background()
+
+	_, err := client.List(ctx)
+	assert.ErrorIs(t, err, keeper.ErrServerAuth)
+	require.NoError(t, client.Register(ctx, "user", "pass", []byte("key")))
+	assert.ErrorIs(t, client.Register(ctx, "user", "pass", nil), keeper.ErrUserExists)
+	_, err = client.Login(ctx, "user", "wrong")
+	assert.ErrorIs(t, err, keeper.ErrServerAuth)
+	key, err := client.Login(ctx, "user", "pass")
 	require.NoError(t, err)
-	assert.Empty(t, left)
+	assert.Equal(t, "key", string(key))
+	assert.ErrorIs(t, client.SetKey(ctx, []byte("old"), []byte("new")), ErrConflict)
+
+	version, err := client.Add(ctx, "id", &proto.FieldKeep{Name: "a", FileName: "f"})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, version)
+	_, err = client.Add(ctx, "id", &proto.FieldKeep{})
+	assert.ErrorIs(t, err, ErrExists)
+	_, err = client.Edit(ctx, "id", &proto.FieldKeep{}, 7)
+	assert.ErrorIs(t, err, ErrConflict)
+	assert.ErrorIs(t, client.Delete(ctx, "none", 1), keeper.ErrNotFound)
+
+	data := bytes.Repeat([]byte("abc"), 100_000)
+	fileVersion, err := client.Upload(ctx, "id", bytes.NewReader(data))
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, fileVersion)
+	var got bytes.Buffer
+	require.NoError(t, client.Download(ctx, "id", &got))
+	assert.True(t, bytes.Equal(data, got.Bytes()))
+	_, err = client.Upload(ctx, "id", io.MultiReader(bytes.NewReader(data), errReader{}))
+	assert.ErrorIs(t, err, errRead)
+	server.SetMaxFile(1000)
+	_, err = client.Upload(ctx, "id", bytes.NewReader(data))
+	assert.ErrorIs(t, err, ErrTooLarge)
+
+	server.CloseRegistration()
+	assert.ErrorIs(t, client.Register(ctx, "new", "pass", nil), keeper.ErrRegistrationClosed)
+	server.Before(func(string) error { return status.Error(codes.ResourceExhausted, "too many attempts, retry in 17 s") })
+	_, err = client.Login(ctx, "user", "pass")
+	var limited *TooManyAttemptsError
+	require.ErrorAs(t, err, &limited)
+	assert.Equal(t, 17*time.Second, limited.RetryAfter)
+	server.Before(func(string) error { return status.Error(codes.Internal, "boom") })
+	_, err = client.List(ctx)
+	assert.ErrorContains(t, err, "boom")
+}
+
+var errRead = errors.New("read")
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errRead }
+
+// Связь восстанавливается сразу, без ожидания внутренних пауз gRPC.
+func TestReconnect(t *testing.T) {
+	cert := fakeserver.NewCert(t, fakeserver.CertOptions{})
+	server := fakeserver.Start(t, cert)
+	server.AddUser("user", "pass")
+	client := newClient(t, pinned(server, cert))
+	server.Stop()
+	for range 3 {
+		_, err := client.Login(context.Background(), "user", "pass")
+		assert.ErrorIs(t, err, keeper.ErrOffline)
+	}
+	server.Restart(t, cert)
+	_, err := client.Login(context.Background(), "user", "pass")
+	assert.NoError(t, err)
+}
+
+func TestTimeouts(t *testing.T) {
+	// Слушатель принимает соединения, но не отвечает.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silent.Close()
+	timeouts := Timeouts{Login: 200 * time.Millisecond, Call: 200 * time.Millisecond, Idle: 200 * time.Millisecond}
+	client := newClient(t, Config{Address: silent.Addr().String(), Timeouts: timeouts})
+	start := time.Now()
+	_, err = client.Login(context.Background(), "user", "pass")
+	assert.ErrorIs(t, err, keeper.ErrOffline)
+	assert.Less(t, time.Since(start), 2*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = client.Login(ctx, "user", "pass")
+	assert.ErrorIs(t, err, context.Canceled)
+
+	// Передача файла дольше Idle допустима, пока данные идут.
+	cert := fakeserver.NewCert(t, fakeserver.CertOptions{})
+	server := fakeserver.Start(t, cert)
+	cfg := pinned(server, cert)
+	cfg.Timeouts = timeouts
+	cfg.Timeouts.Login = 5 * time.Second
+	client = newClient(t, cfg)
+	require.NoError(t, client.Register(context.Background(), "user", "pass", nil))
+	_, err = client.Add(context.Background(), "id", &proto.FieldKeep{FileName: "f"})
+	require.NoError(t, err)
+	start = time.Now()
+	_, err = client.Upload(context.Background(), "id", &slowReader{left: 8, pause: 60 * time.Millisecond})
+	require.NoError(t, err)
+	assert.Greater(t, time.Since(start), timeouts.Idle)
+
+	block := make(chan struct{})
+	defer close(block)
+	server.Before(func(string) error { <-block; return nil })
+	assert.ErrorIs(t, client.Download(context.Background(), "id", io.Discard), keeper.ErrOffline)
+}
+
+type slowReader struct {
+	left  int
+	pause time.Duration
+}
+
+func (r *slowReader) Read(p []byte) (int, error) {
+	if r.left == 0 {
+		return 0, io.EOF
+	}
+	r.left--
+	time.Sleep(r.pause)
+	return min(len(p), chunkSize), nil
 }

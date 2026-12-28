@@ -19,6 +19,17 @@ import (
 // сертификата и ключа. Сертификат можно использовать и как CA.
 func Write(t testing.TB) (certFile string, keyFile string) {
 	t.Helper()
+	return write(t, time.Now().Add(time.Hour))
+}
+
+// WriteExpired создает такой же сертификат с истекшим сроком действия.
+func WriteExpired(t testing.TB) (certFile string, keyFile string) {
+	t.Helper()
+	return write(t, time.Now().Add(-time.Minute))
+}
+
+func write(t testing.TB, notAfter time.Time) (certFile string, keyFile string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +39,7 @@ func Write(t testing.TB) (certFile string, keyFile string) {
 		Subject:               pkix.Name{CommonName: "localhost"},
 		DNSNames:              []string{"localhost"},
 		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
+		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,

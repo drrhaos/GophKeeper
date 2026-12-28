@@ -3,52 +3,30 @@ package configure
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"gotest.tools/v3/assert"
 )
 
 func TestConfig_ReadConfig(t *testing.T) {
-	os.Args = append(os.Args, "--g=127.0.0.1:9080")
-	os.Args = append(os.Args, "--c=ca.crt")
-	os.Args = append(os.Args, "--s=test")
+	t.Setenv("DATA_DIR", "")
+	os.Args = append(os.Args, "--w=vaults")
 
-	type want struct {
-		cfg Config
-		ok  bool
-	}
-	tests := []struct {
-		name  string
-		want  want
-		isEnv bool
-	}{
-		{
-			name:  "positive test #1",
-			isEnv: false,
-			want: want{
-				ok: true,
-				cfg: Config{
-					Address: "127.0.0.1:9080",
-					Secret:  "test",
-					CAFile:  "ca.crt",
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var cfg Config
-			ok := cfg.ReadConfig()
-			assert.Equal(t, tt.want.ok, ok)
-			assert.Equal(t, tt.want.cfg.Address, cfg.Address)
-			assert.Equal(t, tt.want.cfg.CAFile, cfg.CAFile)
-			assert.Equal(t, tt.want.cfg.Secret, cfg.Secret)
-		})
-	}
+	var cfg Config
+	assert.Equal(t, true, cfg.ReadConfig())
+	assert.Equal(t, "vaults", cfg.DataDir)
 }
 
-func TestConfig_SecretRequired(t *testing.T) {
-	cfg := Config{Address: "127.0.0.1:8080"}
-	assert.Equal(t, false, cfg.checkConfig())
+func TestConfig_Env(t *testing.T) {
+	t.Setenv("DATA_DIR", "/tmp/vaults")
+	var cfg Config
+	assert.NilError(t, cfg.readEnv())
+	assert.Equal(t, "/tmp/vaults", cfg.DataDir)
+}
+
+func TestConfig_Defaults(t *testing.T) {
+	var cfg Config
+	assert.Equal(t, true, cfg.checkConfig())
+	assert.Equal(t, ".gophkeeper", filepath.Base(cfg.DataDir))
 }

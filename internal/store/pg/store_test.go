@@ -3,24 +3,24 @@ package pg
 
 import (
 	"context"
-	"errors"
+	"database/sql"
 	"fmt"
 	"os"
-	"reflect"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"gophkeeper/internal/server/configure"
 	"gophkeeper/internal/store"
-	"gophkeeper/pkg/proto"
+	"gophkeeper/internal/store/storetest"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
-	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -71,520 +71,108 @@ func runTests(m *testing.M) int {
 	return m.Run()
 }
 
+var dbCount atomic.Int64
+
 // newEmptyDB создает для теста отдельную базу без миграций и возвращает ее DSN.
 func newEmptyDB(t *testing.T) string {
 	t.Helper()
-	ctx := context.Background()
-	admin, err := pgx.Connect(ctx, fmt.Sprintf(containerDSN, "postgres"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close(ctx)
-
-	name := strings.ToLower(t.Name())
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
-		t.Fatal(err)
-	}
+	admin := connectDB(t, fmt.Sprintf(containerDSN, "postgres"))
+	defer admin.Close()
+	name := fmt.Sprintf("test%d", dbCount.Add(1))
+	_, err := admin.Exec("CREATE DATABASE " + name)
+	require.NoError(t, err)
 	return fmt.Sprintf(containerDSN, name)
 }
 
-func newTestDB(t *testing.T) *Database {
+func connectDB(t *testing.T, dsn string) *sql.DB {
 	t.Helper()
-	dsn := newEmptyDB(t)
-	if err := Migrations(configure.Config{DatabaseDsn: dsn}); err != nil {
-		t.Fatal(err)
-	}
-	db := NewDatabase(dsn)
-	if db == nil {
-		t.Fatal("failed to connect")
-	}
-	t.Cleanup(db.Conn.Close)
+	db, err := connect(context.Background(), dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
 
-// Обновление базы версии 1 с данными не должно терять записи.
-func TestMigrations_Upgrade(t *testing.T) {
-	ctx := context.Background()
-	dsn := newEmptyDB(t)
+func newMigrate(t *testing.T, dsn string) *migrate.Migrate {
+	t.Helper()
 	source, err := iofs.New(fs, "migrations")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	m, err := migrate.NewWithSourceInstance("iofs", source, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Migrate(1); err != nil {
-		t.Fatal(err)
-	}
-	db := NewDatabase(dsn)
-	defer db.Conn.Close()
-	if err := db.UserRegister(ctx, "test", "test"); err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.Conn.Exec(ctx, `INSERT INTO store (user_id, uuid, login, password, data, card_number, card_cvc, card_date, card_owner, file_name, update_at)
-		SELECT id, 'old', 'l', 'p', '', '', '', '', '', '', now() FROM users`)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := Migrations(configure.Config{DatabaseDsn: dsn}); err != nil {
-		t.Fatal(err)
-	}
-	list, ok := db.ListFields(ctx, "test")
-	if !ok || list.GetData()["old"].GetPassword() != "p" {
-		t.Errorf("record lost after upgrade: %v", list)
-	}
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = m.Close() })
+	return m
 }
 
-func TestDatabase_Name(t *testing.T) {
-	ctx := context.Background()
-	db := newTestDB(t)
-	if err := db.UserRegister(ctx, "test", "test"); err != nil {
-		t.Fatal(err)
-	}
-	id, _, _ := db.AddField(ctx, "test", &proto.FieldKeep{Name: "first"})
-	list, _ := db.ListFields(ctx, "test")
-	if got := list.GetData()[id].GetName(); got != "first" {
-		t.Errorf("name after add = %q", got)
-	}
-	db.EditField(ctx, "test", id, &proto.FieldKeep{Name: "second"})
-	list, _ = db.ListFields(ctx, "test")
-	if got := list.GetData()[id].GetName(); got != "second" {
-		t.Errorf("name after edit = %q", got)
-	}
-}
-
-func TestDatabase_MissingRows(t *testing.T) {
-	ctx := context.Background()
-	db := newTestDB(t)
-	for _, user := range []string{"owner", "other"} {
-		if err := db.UserRegister(ctx, user, "test"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	id, _, _ := db.AddField(ctx, "owner", &proto.FieldKeep{})
-
-	if !db.HasField(ctx, "owner", id) || db.HasField(ctx, "other", id) || db.HasField(ctx, "owner", "missing") {
-		t.Error("HasField does not respect the owner")
-	}
-	if _, ok := db.EditField(ctx, "other", id, &proto.FieldKeep{}); ok {
-		t.Error("edited a record of another user")
-	}
-	if _, ok := db.DelField(ctx, "other", id); ok {
-		t.Error("deleted a record of another user")
-	}
-	if err := db.UserLogin(ctx, "missing", "test"); !errors.Is(err, store.ErrAuthentication) {
-		t.Errorf("unknown user: %v", err)
-	}
-}
-
-func TestDatabase_ConcurrentRegister(t *testing.T) {
-	db := newTestDB(t)
-	const attempts = 4
-	errs := make(chan error, attempts)
-	for i := 0; i < attempts; i++ {
-		go func() { errs <- db.UserRegister(context.Background(), "same", "test") }()
-	}
-	created := 0
-	for i := 0; i < attempts; i++ {
-		switch err := <-errs; {
-		case err == nil:
-			created++
-		case !errors.Is(err, store.ErrLoginDuplicate):
-			t.Errorf("unexpected error: %v", err)
-		}
-	}
-	if created != 1 {
-		t.Errorf("created %d users", created)
-	}
-}
-
-func TestDatabase_ListFields(t *testing.T) {
-	db := newTestDB(t)
-
-	err := db.UserRegister(context.Background(), "test", "test")
-	if err != nil {
-		t.Error(err)
-	}
-
-	db.AddField(context.Background(), "test", &proto.FieldKeep{
-		Login:    "test",
-		Password: "test2",
+func TestStore(t *testing.T) {
+	storetest.Run(t, func(t *testing.T) store.StorageInterface {
+		db, err := Open(context.Background(), newEmptyDB(t))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		return db
 	})
-	db.AddField(context.Background(), "test", &proto.FieldKeep{
-		Login:    "test3",
-		Password: "test2",
-	})
+}
 
-	type args struct {
-		ctx  context.Context
-		user string
-	}
-	tests := []struct {
-		name   string
-		args   args
-		wantOk bool
-	}{
-		{
-			name: "Positive test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test",
-			},
-			wantOk: true,
-		},
-		{
-			name: "Negative test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test2",
-			},
-			wantOk: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, gotOk := db.ListFields(tt.args.ctx, tt.args.user)
-
-			if gotOk != tt.wantOk {
-				t.Errorf("Database.ListFields() gotOk = %v, want %v", gotOk, tt.wantOk)
+// Обновление базы с данными не должно терять записи, даже если UUID повторяются.
+func TestMigrations_Upgrade(t *testing.T) {
+	for _, from := range []uint{1, 3, 6} {
+		t.Run(fmt.Sprintf("version %d", from), func(t *testing.T) {
+			ctx := context.Background()
+			dsn := newEmptyDB(t)
+			require.NoError(t, newMigrate(t, dsn).Migrate(from))
+			raw := connectDB(t, dsn)
+			hash, err := bcrypt.GenerateFromPassword([]byte("test"), bcrypt.MinCost)
+			require.NoError(t, err)
+			_, err = raw.Exec(`INSERT INTO users (login, password, registered_at, last_time) VALUES ('test', $1, now(), now())`, string(hash))
+			require.NoError(t, err)
+			ids := []string{"old", "same", "same"}
+			if from >= 4 {
+				ids[2] = "third" // повторы уже запрещены
 			}
+			for _, id := range ids {
+				_, err = raw.Exec(`INSERT INTO store (user_id, uuid, login, password, data, card_number, card_cvc, card_date, card_owner, file_name, update_at)
+					SELECT id, $1::varchar, 'l', 'p', '', '', '', '', '', '', now() FROM users`, id)
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, migrations(ctx, dsn))
+			require.NoError(t, migrations(ctx, dsn), "повторный запуск")
+
+			db := newStore(raw)
+			key, _, err := db.UserLogin(ctx, "test", "test")
+			require.NoError(t, err)
+			assert.Empty(t, key)
+			list, err := db.ListFields(ctx, "test")
+			require.NoError(t, err)
+			require.Len(t, list.GetData(), 3)
+			assert.Contains(t, list.GetData(), "same")
+			assert.Equal(t, "p", list.GetData()["old"].GetPassword())
+			for id := range list.GetData() {
+				assert.EqualValues(t, 1, list.GetVersions()[id])
+				assert.EqualValues(t, 0, list.GetFileVersions()[id])
+			}
+			assert.Empty(t, list.GetDeleted())
+			require.NoError(t, db.DelField(ctx, "test", "old", 1, func() error { return nil }))
+			list, err = db.ListFields(ctx, "test")
+			require.NoError(t, err)
+			assert.Equal(t, []string{"old"}, list.GetDeleted())
+			assert.Len(t, list.GetData(), 2)
 		})
 	}
 }
 
-func TestDatabase_UserRegister(t *testing.T) {
-	db := newTestDB(t)
-
-	type args struct {
-		ctx      context.Context
-		login    string
-		password string
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "Positive test #1",
-			args: args{
-				ctx:      context.Background(),
-				login:    "test",
-				password: "test",
-			},
-			wantErr: false,
-		},
-		{
-			name: "Negative test #1",
-			args: args{
-				ctx:      context.Background(),
-				login:    "test",
-				password: "test",
-			},
-			wantErr: true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := db.UserRegister(tt.args.ctx, tt.args.login, tt.args.password); (err != nil) != tt.wantErr {
-				t.Errorf("Database.UserRegister() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
+func TestMigrations_DownAndUp(t *testing.T) {
+	m := newMigrate(t, newEmptyDB(t))
+	require.NoError(t, m.Up())
+	require.NoError(t, m.Migrate(3))
+	require.NoError(t, m.Up())
+	require.NoError(t, m.Down())
+	require.NoError(t, m.Up())
 }
 
-func TestDatabase_UserLogin(t *testing.T) {
-	db := newTestDB(t)
-
-	err := db.UserRegister(context.Background(), "test", "test")
-	if err != nil {
-		t.Error(err)
-	}
-
-	type args struct {
-		ctx      context.Context
-		login    string
-		password string
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "Positive test #1",
-			args: args{
-				ctx:      context.Background(),
-				login:    "test",
-				password: "test",
-			},
-			wantErr: false,
-		},
-		{
-			name: "Negative test #1",
-			args: args{
-				ctx:      context.Background(),
-				login:    "test",
-				password: "test2",
-			},
-			wantErr: true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := db.UserLogin(tt.args.ctx, tt.args.login, tt.args.password); (err != nil) != tt.wantErr {
-				t.Errorf("Database.UserLogin() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestDatabase_AddField(t *testing.T) {
-	db := newTestDB(t)
-
-	err := db.UserRegister(context.Background(), "test", "test")
-	if err != nil {
-		t.Error(err)
-	}
-
-	type args struct {
-		ctx  context.Context
-		user string
-		data *proto.FieldKeep
-	}
-	tests := []struct {
-		name  string
-		args  args
-		want  string
-		want1 *proto.FieldKeep
-		want2 bool
-	}{
-		{
-			name: "Positive test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test",
-				data: &proto.FieldKeep{
-					Login:    "test",
-					Password: "test",
-				},
-			},
-			want: "66323904-cbbc-46cf-bc3b-bd84362c426a",
-			want1: &proto.FieldKeep{
-				Login:    "test",
-				Password: "test",
-			},
-			want2: true,
-		},
-		{
-			name: "Negative test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test2",
-				data: &proto.FieldKeep{
-					Login:    "test",
-					Password: "test",
-				},
-			},
-			want:  "",
-			want1: nil,
-			want2: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, got1, got2 := db.AddField(tt.args.ctx, tt.args.user, tt.args.data)
-			if got2 != tt.want2 {
-				t.Errorf("Database.AddField() got2 = %v, want %v", got2, tt.want2)
-			}
-			if len([]rune(got)) != len([]rune(tt.want)) {
-				t.Errorf("Database.AddField() got = %v", got)
-			}
-			if !reflect.DeepEqual(got1, tt.want1) {
-				t.Errorf("Database.AddField() got1 = %v, want %v", got1, tt.want1)
-			}
-		})
-	}
-}
-
-func TestDatabase_EditField(t *testing.T) {
-	db := newTestDB(t)
-
-	err := db.UserRegister(context.Background(), "test", "test")
-	if err != nil {
-		t.Error(err)
-	}
-
-	uuid1, _, _ := db.AddField(context.Background(), "test", &proto.FieldKeep{
-		Login:    "test",
-		Password: "test2",
-	})
-	uuid2, _, _ := db.AddField(context.Background(), "test", &proto.FieldKeep{
-		Login:    "test3",
-		Password: "test2",
-	})
-
-	type args struct {
-		ctx  context.Context
-		user string
-		uuid string
-		data *proto.FieldKeep
-	}
-	tests := []struct {
-		name  string
-		args  args
-		want  *proto.FieldKeep
-		want1 bool
-	}{
-		{
-			name: "Positive test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test",
-				uuid: uuid1,
-				data: &proto.FieldKeep{
-					Login:    "test2",
-					Password: "test2",
-				},
-			},
-			want: &proto.FieldKeep{
-				Login:    "test2",
-				Password: "test2",
-			},
-			want1: true,
-		},
-		{
-			name: "Negative test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test2",
-				uuid: uuid2,
-				data: &proto.FieldKeep{
-					Login:    "test3",
-					Password: "test3",
-				},
-			},
-			want:  nil,
-			want1: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, got1 := db.EditField(tt.args.ctx, tt.args.user, tt.args.uuid, tt.args.data)
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("Database.EditField() got = %v, want %v", got, tt.want)
-			}
-			if got1 != tt.want1 {
-				t.Errorf("Database.EditField() got1 = %v, want %v", got1, tt.want1)
-			}
-		})
-	}
-}
-
-func TestDatabase_getUserID(t *testing.T) {
-	db := newTestDB(t)
-
-	err := db.UserRegister(context.Background(), "test", "test")
-	if err != nil {
-		t.Error(err)
-	}
-
-	type args struct {
-		ctx  context.Context
-		user string
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "Positive test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test",
-			},
-			wantErr: false,
-		},
-		{
-			name: "Negative test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test2",
-			},
-			wantErr: true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := db.getUserID(tt.args.ctx, tt.args.user)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Database.getUserID() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-		})
-	}
-}
-
-func TestDatabase_DelField(t *testing.T) {
-	db := newTestDB(t)
-
-	err := db.UserRegister(context.Background(), "test", "test")
-	if err != nil {
-		t.Error(err)
-	}
-
-	uuid1, _, _ := db.AddField(context.Background(), "test", &proto.FieldKeep{
-		Login:    "test",
-		Password: "test2",
-	})
-	uuid2, _, _ := db.AddField(context.Background(), "test", &proto.FieldKeep{
-		Login:    "test3",
-		Password: "test2",
-	})
-
-	type args struct {
-		ctx  context.Context
-		user string
-		uuid string
-	}
-	tests := []struct {
-		name  string
-		args  args
-		want  string
-		want1 bool
-	}{
-		{
-			name: "Positive test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test",
-				uuid: uuid1,
-			},
-			want:  uuid1,
-			want1: true,
-		},
-		{
-			name: "Negative test #1",
-			args: args{
-				ctx:  context.Background(),
-				user: "test2",
-				uuid: uuid2,
-			},
-			want1: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, got1 := db.DelField(tt.args.ctx, tt.args.user, tt.args.uuid)
-			if got != tt.want {
-				t.Errorf("Database.DelField() got = %v, want %v", got, tt.want)
-			}
-			if got1 != tt.want1 {
-				t.Errorf("Database.DelField() got1 = %v, want %v", got1, tt.want1)
-			}
-		})
-	}
+func TestOpen_Error(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Open(canceled, "postgres://127.0.0.1:1/none?sslmode=disable")
+	assert.Error(t, err)
+	_, err = Open(context.Background(), "postgres://127.0.0.1:1/none?sslmode=disable")
+	assert.Error(t, err)
 }
