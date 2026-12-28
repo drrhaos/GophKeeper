@@ -4,11 +4,9 @@ package crypt
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,8 +17,7 @@ import (
 )
 
 const (
-	// prefixV2 отмечает данные, зашифрованные ключом Argon2id.
-	// Данные без префикса созданы старыми версиями клиента (ключ MD5).
+	// prefixV2 обозначает версию формата шифрования.
 	prefixV2 = "v2:"
 
 	keySize       = 32
@@ -36,9 +33,8 @@ var (
 
 // Cipher шифрует и расшифровывает данные пользователя.
 type Cipher struct {
-	key    []byte
-	aead   cipher.AEAD
-	legacy cipher.AEAD
+	key  []byte
+	aead cipher.AEAD
 }
 
 // NewCipher выводит ключ из секрета. Соль зависит от логина, поэтому на всех
@@ -55,14 +51,7 @@ func NewCipher(secret string, login string) (*Cipher, error) {
 		return nil, err
 	}
 
-	// Ключ старого формата, нужен только для чтения ранее сохраненных записей.
-	hash := md5.Sum([]byte(secret))
-	legacy, err := newGCM([]byte(hex.EncodeToString(hash[:])))
-	if err != nil {
-		return nil, err
-	}
-
-	return &Cipher{key: key, aead: aead, legacy: legacy}, nil
+	return &Cipher{key: key, aead: aead}, nil
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -128,25 +117,23 @@ func (c *Cipher) Encrypt(plaintext string) (string, error) {
 	return prefixV2 + base64.StdEncoding.EncodeToString(ciphertext), nil
 }
 
-// Decrypt расшифровывает строку, в том числе сохраненную в старом формате.
+// Decrypt расшифровывает строку, созданную Encrypt.
 func (c *Cipher) Decrypt(data string) (string, error) {
 	if data == "" {
 		return "", nil
 	}
 
-	aead := c.legacy
-	encoded, isV2 := strings.CutPrefix(data, prefixV2)
-	if isV2 {
-		aead = c.aead
-	}
-
-	ciphertext, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(ciphertext) < aead.NonceSize() {
+	encoded, ok := strings.CutPrefix(data, prefixV2)
+	if !ok {
 		return "", ErrDecrypt
 	}
-	nonce, ciphertext := ciphertext[:aead.NonceSize()], ciphertext[aead.NonceSize():]
+	ciphertext, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(ciphertext) < c.aead.NonceSize() {
+		return "", ErrDecrypt
+	}
+	nonce, ciphertext := ciphertext[:c.aead.NonceSize()], ciphertext[c.aead.NonceSize():]
 
-	plaintext, err := aead.Open(nil, nonce, ciphertext, nil)
+	plaintext, err := c.aead.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
 		return "", ErrDecrypt
 	}

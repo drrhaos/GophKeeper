@@ -84,25 +84,19 @@ func (c *Cipher) EncryptStream(dst io.Writer, src io.Reader) error {
 	}
 }
 
-// DecryptStream расшифровывает src и записывает результат в dst. Файлы без
-// сигнатуры загружены старыми версиями клиента без шифрования и копируются как есть.
+// DecryptStream расшифровывает src и записывает результат в dst.
+// Данные без сигнатуры отклоняются: сервер не может подменить файл незашифрованным.
 func (c *Cipher) DecryptStream(dst io.Writer, src io.Reader) error {
 	r := bufio.NewReader(src)
-	magic, err := r.Peek(len(fileMagic))
-	if err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	if !bytes.Equal(magic, []byte(fileMagic)) {
-		_, err := io.Copy(dst, r)
-		return err
-	}
-
 	header := make([]byte, len(fileMagic)+fileSaltSize)
 	if _, err := io.ReadFull(r, header); err != nil {
-		if errors.Is(err, io.ErrUnexpectedEOF) {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return ErrDecrypt
 		}
 		return err
+	}
+	if !bytes.HasPrefix(header, []byte(fileMagic)) {
+		return ErrDecrypt
 	}
 	aead, err := c.fileAEAD(header[len(fileMagic):])
 	if err != nil {

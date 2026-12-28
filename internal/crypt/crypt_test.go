@@ -3,10 +3,8 @@ package crypt
 
 import (
 	"bytes"
-	"crypto/md5"
 	"crypto/rand"
-	"encoding/base64"
-	"encoding/hex"
+	"strings"
 	"testing"
 
 	"gophkeeper/pkg/proto"
@@ -48,21 +46,9 @@ func TestEncDecField(t *testing.T) {
 	assert.ErrorIs(t, err, ErrDecrypt)
 }
 
-func TestDecrypt_LegacyFormat(t *testing.T) {
-	hash := md5.Sum([]byte("test"))
-	aead, err := newGCM([]byte(hex.EncodeToString(hash[:])))
-	require.NoError(t, err)
-	nonce := make([]byte, aead.NonceSize())
-	old := base64.StdEncoding.EncodeToString(aead.Seal(nonce, nonce, []byte("old value"), nil))
-
-	got, err := newTestCipher(t, "test", "user").Decrypt(old)
-	require.NoError(t, err)
-	assert.Equal(t, "old value", got)
-}
-
 func TestDecrypt_Invalid(t *testing.T) {
 	c := newTestCipher(t, "secret", "user")
-	for _, data := range []string{"YWJj", "v2:YWJj", "v2:", "не base64"} {
+	for _, data := range []string{"YWJj", "v2:YWJj", "v2:", "v2:не base64"} {
 		_, err := c.Decrypt(data)
 		assert.ErrorIs(t, err, ErrDecrypt, data)
 	}
@@ -101,11 +87,11 @@ func TestStream_DetectsCorruption(t *testing.T) {
 	}
 }
 
-func TestStream_LegacyPlainFile(t *testing.T) {
+func TestStream_RejectsPlainFile(t *testing.T) {
 	c := newTestCipher(t, "secret", "user")
-	for _, plain := range []string{"", "abc", "обычный файл без шифрования"} {
+	for _, plain := range []string{"", "abc", strings.Repeat("обычный файл без шифрования", 10)} {
 		var dec bytes.Buffer
-		require.NoError(t, c.DecryptStream(&dec, bytes.NewReader([]byte(plain))))
-		assert.Equal(t, plain, dec.String())
+		assert.ErrorIs(t, c.DecryptStream(&dec, strings.NewReader(plain)), ErrDecrypt)
+		assert.Zero(t, dec.Len())
 	}
 }
