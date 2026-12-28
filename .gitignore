@@ -26,3 +26,8 @@ index.html
 go.work
 go.work.sum
 .env
+
+# Сертификаты и приватные ключи (см. tools/gen_certs.sh)
+cmd/server/certs/
+*.key
+/data/
