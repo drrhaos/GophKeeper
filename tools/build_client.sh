@@ -1,7 +1,7 @@
 #!/bin/bash
 
 
-git_hash=`git tag | head -n 1`
+git_hash=`git describe --tags --always`
 
 current_time=`date +"%Y-%m-%d:T%H:%M:%S"`
 

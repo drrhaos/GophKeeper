@@ -80,3 +80,26 @@ Usage of ./cmd/client/client:
   -s string
         Ключ шифрования (обязательный)
 ```
+
+## Релизы
+
+Готовые сборки для Linux, macOS и Windows (amd64 и arm64) лежат на странице [Releases](https://github.com/drrhaos/GophKeeper/releases). Целостность архивов можно проверить по `checksums.txt`.
+
+Запуск сервера из архива (нужны Postgres, `openssl` и `bash`):
+
+```
+./tools/gen_certs.sh ./certs
+export SECRET_KEY=$(openssl rand -hex 32)
+./gophkeeper-server -s ./swagger-ui/ -d "postgres://postgres:example@127.0.0.1:5432/gophkeeper?sslmode=disable"
+```
+
+Сохраните значение `SECRET_KEY`: при его смене все выданные токены перестанут действовать.
+
+Чтобы выпустить новую версию, отправьте тег. GitHub Actions прогонит тесты, соберет архивы и опубликует релиз:
+
+```
+git tag -a v1.0.0 -m "v1.0.0"
+git push origin v1.0.0
+```
+
+Тег с суффиксом, например `v1.0.0-rc1`, создаст предварительный релиз.

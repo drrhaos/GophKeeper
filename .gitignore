@@ -31,3 +31,6 @@ go.work.sum
 cmd/server/certs/
 *.key
 /data/
+
+# Сборка релиза
+/dist/
