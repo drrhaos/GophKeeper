@@ -46,7 +46,6 @@ archives:
     files:
       - README.md
       - swagger-ui/*
-      - tools/gen_certs.sh
 
 checksum:
   name_template: checksums.txt
