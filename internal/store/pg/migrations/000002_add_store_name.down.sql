@@ -1,0 +1,1 @@
+ALTER TABLE public.store DROP COLUMN IF EXISTS name;

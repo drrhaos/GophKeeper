@@ -11,6 +11,9 @@ import (
 	"go.uber.org/zap"
 )
 
+// minSecretKeyLen минимальная длина ключа подписи JWT.
+const minSecretKeyLen = 32
+
 // Config хранит текущую конфигурацию сервиса.
 type Config struct {
 	Port        string `env:"PORT" json:"address,omitempty"`              // порт сервера grpc
@@ -20,7 +23,7 @@ type Config struct {
 	CertFile    string `env:"CERT_FILE" json:"cert_file,omitempty"`       // путь до сертификата
 	KeyFile     string `env:"KEY_FILE" json:"key_file,omitempty"`         // путь до ключа
 	DatabaseDsn string `env:"DATABASE_DSN" json:"database_dsn,omitempty"` // DSN базы данных
-	SecretKey   string `env:"SECRET_KEY" json:"secret_key,omitempty"`     // ключ шифрования
+	SecretKey   string `env:"SECRET_KEY" json:"secret_key,omitempty"`     // ключ подписи JWT
 }
 
 func (cfg *Config) readFlags() {
@@ -82,7 +85,12 @@ func (cfg *Config) checkConfig() bool {
 		cfg.PortRest = "8081"
 	}
 
-	err := os.MkdirAll(cfg.WorkPath, os.ModePerm)
+	if len(cfg.SecretKey) < minSecretKeyLen {
+		logger.Log.Error("Переменная SECRET_KEY не задана или короче 32 символов")
+		return false
+	}
+
+	err := os.MkdirAll(cfg.WorkPath, 0o700)
 
 	return err == nil
 }

@@ -21,6 +21,7 @@ type StorageInterface interface {
 	EditField(ctx context.Context, user string, uuid string, data *proto.FieldKeep) (*proto.FieldKeep, bool)
 	DelField(ctx context.Context, user string, uuid string) (string, bool)
 	ListFields(ctx context.Context, user string) (fieldExt *proto.ListFielsdKeepResponse, ok bool)
+	HasField(ctx context.Context, user string, uuid string) bool
 }
 
 // StorageContext содержит текущее хранилище.
@@ -61,4 +62,9 @@ func (sc *StorageContext) DelField(ctx context.Context, user string, uuid string
 // ListFields возвращает список данных пользователя.
 func (sc *StorageContext) ListFields(ctx context.Context, user string) (fieldExt *proto.ListFielsdKeepResponse, ok bool) {
 	return sc.storage.ListFields(ctx, user)
+}
+
+// HasField проверяет, что запись существует и принадлежит пользователю.
+func (sc *StorageContext) HasField(ctx context.Context, user string, uuid string) bool {
+	return sc.storage.HasField(ctx, user, uuid)
 }

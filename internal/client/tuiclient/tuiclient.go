@@ -5,9 +5,9 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"io"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"gophkeeper/internal/client/configure"
 	"gophkeeper/internal/client/grpcclient"
@@ -55,7 +55,10 @@ type Form struct {
 
 	chainFocus tui.SimpleFocusChain
 
-	change bool
+	change      bool
+	fileMode    bool   // открыт ввод пути к файлу
+	fileName    string // имя файла текущей записи
+	pendingFile string // путь к файлу, который нужно загрузить при сохранении
 }
 
 // NewForm создает базовую форму.
@@ -69,6 +72,32 @@ func (fm *Form) NewForm(cfg configure.Config, buildVersion string, buildDate str
 	}
 	fm.cli = formLogin.Cli
 
+	boxGeneral := fm.build()
+
+	fm.ui, err = tui.New(boxGeneral)
+	if err != nil {
+		panic(err)
+	}
+
+	fm.ui.SetKeybinding("Esc", func() { fm.ui.Quit() })
+	fm.ui.SetKeybinding("Up", fm.upList)
+	fm.ui.SetKeybinding("Down", fm.downList)
+
+	if err := fm.loadItems(); err != nil {
+		fm.statusBar.SetText(err.Error())
+	}
+
+	if len(fm.listFields.GetData()) > 0 {
+		fm.listRows.Select(0)
+	}
+	fm.setChainFocus(0)
+	if err := fm.ui.Run(); err != nil {
+		panic(err)
+	}
+}
+
+// build создает виджеты формы и назначает обработчики.
+func (fm *Form) build() *tui.Box {
 	fm.listRows = tui.NewList()
 
 	fm.statusField = tui.NewLabel("")
@@ -160,15 +189,6 @@ func (fm *Form) NewForm(cfg configure.Config, buildVersion string, buildDate str
 		fm.statusBar,
 	)
 
-	fm.ui, err = tui.New(boxGeneral)
-	if err != nil {
-		panic(err)
-	}
-
-	fm.ui.SetKeybinding("Esc", func() { fm.ui.Quit() })
-	fm.ui.SetKeybinding("Up", fm.upList)
-	fm.ui.SetKeybinding("Down", fm.downList)
-
 	fm.listRows.OnSelectionChanged(fm.setFeld)
 
 	fm.saveButton.OnActivated(fm.saveField)
@@ -180,6 +200,8 @@ func (fm *Form) NewForm(cfg configure.Config, buildVersion string, buildDate str
 	fm.saveFileButton.OnActivated(fm.saveFile)
 	fm.loadFileButton.OnActivated(fm.loadFile)
 	fm.saveLoadFileButton.OnActivated(fm.saveLoadFile)
+	fm.cancelFileButton.OnActivated(fm.cancelFile)
+	fm.delFileButton.OnActivated(fm.deleteFile)
 
 	fm.nameEdit.OnTextChanged(fm.setChanged)
 	fm.loginEdit.OnTextChanged(fm.setChanged)
@@ -190,77 +212,76 @@ func (fm *Form) NewForm(cfg configure.Config, buildVersion string, buildDate str
 	fm.cardDateEdit.OnTextChanged(fm.setChanged)
 	fm.cardOwnerEdit.OnTextChanged(fm.setChanged)
 
-	fm.loadItems()
-
-	if len(fm.listFields.GetData()) > 0 {
-		fm.listRows.SetSelected(0)
-		fm.setFeld(fm.listRows)
-	}
-	fm.setChainFocus(0)
-	if err := fm.ui.Run(); err != nil {
-		panic(err)
-	}
+	return boxGeneral
 }
 
-func (fm *Form) loadItems() {
-	fm.listFields = fm.cli.GetListFields()
+// loadItems обновляет список записей. Записи, которые удалось прочитать,
+// показываются, даже если функция вернула ошибку.
+func (fm *Form) loadItems() error {
+	var err error
+	fm.listFields, err = fm.cli.GetListFields()
 	fm.listRows.RemoveItems()
-	for fieldKeep := range fm.listFields.GetData() {
-		fm.listRows.AddItems(fieldKeep)
+	uuids := make([]string, 0, len(fm.listFields.GetData()))
+	for uuid := range fm.listFields.GetData() {
+		uuids = append(uuids, uuid)
 	}
+	sort.Strings(uuids)
+	fm.listRows.AddItems(uuids...)
+	return err
+}
+
+// selected возвращает UUID выбранной записи.
+func (fm *Form) selected() (string, bool) {
+	if i := fm.listRows.Selected(); i < 0 || i >= fm.listRows.Length() {
+		fm.statusBar.SetText("Запись не выбрана")
+		return "", false
+	}
+	return fm.listRows.SelectedItem(), true
+}
+
+func (fm *Form) resetChanges() {
+	fm.change = false
+	fm.pendingFile = ""
+	fm.statusField.SetText("")
 }
 
 func (fm *Form) saveField(_ *tui.Button) {
-	if fm.listRows.Selected() < 0 {
-		fm.statusBar.SetText("Запись не выбрана")
+	uuid, ok := fm.selected()
+	if !ok {
 		return
 	}
 
-	tmpFieldKeep := proto.FieldKeep{
-		Name:       fm.nameEdit.Text(),
-		Login:      fm.loginEdit.Text(),
-		Password:   fm.passwordEdit.Text(),
-		Data:       fm.dataEdit.Text(),
-		CardNumber: fm.cardNumberEdit.Text(),
-		CardCVC:    fm.cardCVCEdit.Text(),
-		CardDate:   fm.dataEdit.Text(),
-		CardOwner:  fm.cardOwnerEdit.Text(),
-		FileName:   fm.fileNameEdit.Text(),
-	}
-
-	tmpFieldExt := &proto.EditFieldKeepRequest{
-		Uuid: fm.listRows.SelectedItem(),
-		Data: &tmpFieldKeep,
-	}
-
-	res, err := fm.cli.SaveField(tmpFieldExt)
+	res, err := fm.cli.SaveField(&proto.EditFieldKeepRequest{
+		Uuid: uuid,
+		Data: &proto.FieldKeep{
+			Name:       fm.nameEdit.Text(),
+			Login:      fm.loginEdit.Text(),
+			Password:   fm.passwordEdit.Text(),
+			Data:       fm.dataEdit.Text(),
+			CardNumber: fm.cardNumberEdit.Text(),
+			CardCVC:    fm.cardCVCEdit.Text(),
+			CardDate:   fm.cardDateEdit.Text(),
+			CardOwner:  fm.cardOwnerEdit.Text(),
+			FileName:   fm.fileName,
+		},
+	})
 	if err != nil {
 		fm.statusBar.SetText(err.Error())
 		return
 	}
 
-	filePath := filepath.Join(fm.cfg.StaticPath, fm.listRows.SelectedItem())
-	_, err = os.Stat(filePath)
-	if err != nil {
-		fm.statusBar.SetText("Файл не существует")
-		return
-	}
-
-	if fm.fileNameEdit.Text() != "" {
-		err = fm.cli.Upload(context.Background(), filePath)
+	if fm.pendingFile != "" {
+		err = fm.cli.Upload(context.Background(), uuid, fm.pendingFile)
 		if err != nil {
-			fm.statusBar.SetText("Не удалось загрузить файл")
+			fm.statusBar.SetText(fmt.Sprintf("Запись сохранена, но файл не загружен: %s", err))
 			return
 		}
-	} else {
-		fm.statusBar.SetText("Файл не выбран")
-		return
 	}
 
-	fm.listFields.Data[fm.listRows.SelectedItem()] = res.Data
+	fm.listFields.Data[uuid] = res.Data
 
-	fm.change = false
-	fm.statusField.SetText("")
+	fm.resetChanges()
+	fm.setChainFocus(0)
 	fm.statusBar.SetText("Запись успешно сохранена")
 }
 
@@ -269,27 +290,25 @@ func (fm *Form) addField(_ *tui.Button) {
 		fm.statusBar.SetText("Сохраните изменения")
 		return
 	}
-	tmpFieldKeep := proto.FieldKeep{}
 
-	tmpField := &proto.AddFieldKeepRequest{
-		Data: &tmpFieldKeep,
-	}
-
-	res, err := fm.cli.AddField(tmpField)
+	res, err := fm.cli.AddField(&proto.AddFieldKeepRequest{Data: &proto.FieldKeep{}})
 	if err != nil {
 		fm.statusBar.SetText(err.Error())
+		return
 	}
 
-	fm.loadItems()
-	var i int
-	for fieldKeep := range fm.listFields.GetData() {
-		if fieldKeep == res.GetUuid() {
+	err = fm.loadItems()
+	for i := 0; i < fm.listRows.Length(); i++ {
+		fm.listRows.SetSelected(i)
+		if fm.listRows.SelectedItem() == res.GetUuid() {
 			fm.listRows.Select(i)
+			break
 		}
-		i++
 	}
-	fm.change = false
-	fm.statusField.SetText("")
+	if err != nil {
+		fm.statusBar.SetText(err.Error())
+		return
+	}
 	fm.statusBar.SetText(fmt.Sprintf("Запись успешно добавлена %s", res.GetUuid()))
 }
 
@@ -298,45 +317,40 @@ func (fm *Form) deleteField(_ *tui.Button) {
 		fm.statusBar.SetText("Сохраните изменения")
 		return
 	}
-	if fm.listRows.Selected() < 0 {
-		fm.statusBar.SetText("Запись не выбрана")
+	uuid, ok := fm.selected()
+	if !ok {
 		return
 	}
 
-	tmpField := &proto.DeleteFieldKeepRequest{
-		Uuid: fm.listRows.SelectedItem(),
-	}
-
-	res, err := fm.cli.DelField(tmpField)
+	_, err := fm.cli.DelField(&proto.DeleteFieldKeepRequest{Uuid: uuid})
 	if err != nil {
 		fm.statusBar.SetText(err.Error())
+		return
 	}
-	fm.loadItems()
+	err = fm.loadItems()
 	if fm.listRows.Length() > 0 {
 		fm.listRows.Select(0)
-	} else {
-		fm.listRows.Select(-1)
 	}
-	fm.statusBar.SetText(fmt.Sprintf("Запись успешно удалена %s", res.GetUuid()))
+	if err != nil {
+		fm.statusBar.SetText(err.Error())
+		return
+	}
+	fm.statusBar.SetText(fmt.Sprintf("Запись успешно удалена %s", uuid))
 }
 
 func (fm *Form) cancelField(_ *tui.Button) {
 	if !fm.change {
 		return
 	}
-	if fm.listRows.Selected() < 0 {
-		fm.statusBar.SetText("Запись не выбрана")
+	uuid, ok := fm.selected()
+	if !ok {
 		return
 	}
-	id := fm.listRows.Selected()
-	uuid := fm.listRows.SelectedItem()
 
-	fm.loadItems()
-	fm.listRows.Select(id)
+	fm.resetChanges()
+	fm.setFeld(fm.listRows)
+	fm.setChainFocus(0)
 	fm.statusBar.SetText(fmt.Sprintf("Изменения отменены %s", uuid))
-
-	fm.change = false
-	fm.statusField.SetText("")
 }
 
 func (fm *Form) setFeld(l *tui.List) {
@@ -344,139 +358,123 @@ func (fm *Form) setFeld(l *tui.List) {
 		return
 	}
 
-	if l.Length() == 0 {
-		return
+	field := &proto.FieldKeep{}
+	if i := l.Selected(); i >= 0 && i < l.Length() {
+		field = fm.listFields.GetData()[l.SelectedItem()]
 	}
-	mapList := fm.listFields.GetData()[l.SelectedItem()]
-	fm.nameEdit.SetText(mapList.Name)
-	fm.loginEdit.SetText(mapList.Login)
-	fm.passwordEdit.SetText(mapList.Password)
-	fm.dataEdit.SetText(mapList.Data)
-	fm.cardNumberEdit.SetText(mapList.CardNumber)
-	fm.cardCVCEdit.SetText(mapList.CardCVC)
-	fm.cardDateEdit.SetText(mapList.CardDate)
-	fm.cardOwnerEdit.SetText(mapList.CardOwner)
-	fm.fileNameEdit.SetText(mapList.FileName)
+	fm.nameEdit.SetText(field.GetName())
+	fm.loginEdit.SetText(field.GetLogin())
+	fm.passwordEdit.SetText(field.GetPassword())
+	fm.dataEdit.SetText(field.GetData())
+	fm.cardNumberEdit.SetText(field.GetCardNumber())
+	fm.cardCVCEdit.SetText(field.GetCardCVC())
+	fm.cardDateEdit.SetText(field.GetCardDate())
+	fm.cardOwnerEdit.SetText(field.GetCardOwner())
+	fm.fileName = field.GetFileName()
+	fm.fileNameEdit.SetText(fm.fileName)
+}
+
+// setFileButtons заменяет кнопки после подписи и поля с именем файла.
+func (fm *Form) setFileButtons(buttons ...*tui.Button) {
+	for fm.boxFile.Length() > 2 {
+		fm.boxFile.Remove(fm.boxFile.Length() - 1)
+	}
+	for _, button := range buttons {
+		fm.boxFile.Append(button)
+	}
+}
+
+// openFileInput показывает поле ввода пути к файлу.
+func (fm *Form) openFileInput(label string, chain int, confirm *tui.Button) {
+	fm.fileMode = true
+	fm.setFileButtons(confirm, fm.cancelFileButton)
+	fm.fileNameLabel.SetText(label)
+	fm.fileNameEdit.SetText("")
+	fm.setChainFocus(chain)
+}
+
+// closeFileInput возвращает обычный вид строки с файлом.
+func (fm *Form) closeFileInput() {
+	fm.fileMode = false
+	fm.setFileButtons(fm.addFileButton, fm.delFileButton, fm.loadFileButton)
+	fm.fileNameLabel.SetText("Файл: ")
+	fm.fileNameEdit.SetText(fm.fileName)
+	if fm.change {
+		fm.setChainFocus(4)
+	} else {
+		fm.setChainFocus(0)
+	}
 }
 
 func (fm *Form) addFile(_ *tui.Button) {
-	if fm.listRows.Selected() < 0 {
-		fm.statusBar.SetText("Запись не выбрана")
+	if _, ok := fm.selected(); !ok {
 		return
 	}
-	fm.boxFile.Remove(4)
-	fm.boxFile.Remove(3)
-	fm.boxFile.Remove(2)
-	fm.boxFile.Append(fm.saveFileButton)
-	fm.boxFile.Append(fm.cancelFileButton)
-	fm.fileNameLabel.SetText("Укажите путь до файла: ")
-	fm.setChainFocus(1)
+	fm.openFileInput("Укажите путь до файла: ", 1, fm.saveFileButton)
 }
 
 func (fm *Form) saveFile(_ *tui.Button) {
-	if fm.listRows.Selected() < 0 {
-		fm.statusBar.SetText("Запись не выбрана")
-		return
-	}
-	_, err := os.Stat(fm.fileNameEdit.Text())
-	if err != nil {
+	path := fm.fileNameEdit.Text()
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
 		fm.statusBar.SetText("Файл не существует")
 		return
 	}
 
-	srcFile, err := os.Open(fm.fileNameEdit.Text())
-	if err != nil {
-		fm.statusBar.SetText("Не удалось прочитать файл")
+	fm.pendingFile = path
+	fm.fileName = filepath.Base(path)
+	fm.setChanged(nil)
+	fm.closeFileInput()
+	fm.statusBar.SetText("Файл добавлен. Сохраните запись, чтобы загрузить его")
+}
+
+func (fm *Form) deleteFile(_ *tui.Button) {
+	if _, ok := fm.selected(); !ok {
 		return
 	}
-	defer srcFile.Close()
-
-	destPath := filepath.Join(fm.cfg.StaticPath, fm.listRows.SelectedItem())
-
-	destFile, err := os.Create(destPath)
-	if err != nil {
-		fm.statusBar.SetText("Не удалось записать файл")
+	if fm.fileName == "" {
+		fm.statusBar.SetText("У записи нет файла")
 		return
 	}
-	defer destFile.Close()
+	fm.pendingFile = ""
+	fm.fileName = ""
+	fm.setChanged(nil)
+	fm.closeFileInput()
+	fm.statusBar.SetText("Файл будет удален после сохранения записи")
+}
 
-	_, err = io.Copy(destFile, srcFile)
-	if err != nil {
-		fm.statusBar.SetText("Не удалось записать файл")
-		return
-	}
-
-	_, nameFile := filepath.Split(srcFile.Name())
-	fm.fileNameEdit.SetText(nameFile)
-
-	fm.fileNameLabel.SetText("Файл: ")
-	fm.boxFile.Append(fm.addFileButton)
-	fm.boxFile.Append(fm.delFileButton)
-	fm.boxFile.Append(fm.loadFileButton)
-	fm.boxFile.Remove(3)
-	fm.boxFile.Remove(2)
-	fm.setChainFocus(0)
-	fm.statusBar.SetText("Файл добавлен")
-	fm.setChainFocus(4)
-	fm.change = true
+func (fm *Form) cancelFile(_ *tui.Button) {
+	fm.closeFileInput()
 }
 
 func (fm *Form) loadFile(_ *tui.Button) {
-	if fm.listRows.Selected() < 0 {
-		fm.statusBar.SetText("Запись не выбрана")
+	uuid, ok := fm.selected()
+	if !ok {
 		return
 	}
-	fm.boxFile.Remove(4)
-	fm.boxFile.Remove(3)
-	fm.boxFile.Remove(2)
-	fm.boxFile.Append(fm.saveLoadFileButton)
-	fm.boxFile.Append(fm.cancelFileButton)
-	fm.fileNameLabel.SetText("Укажите путь для сохранения файла: ")
-	fm.setChainFocus(2)
+	if fm.listFields.GetData()[uuid].GetFileName() == "" {
+		fm.statusBar.SetText("У записи нет сохраненного файла")
+		return
+	}
+	fm.openFileInput("Укажите путь для сохранения файла: ", 2, fm.saveLoadFileButton)
 }
 
 func (fm *Form) saveLoadFile(_ *tui.Button) {
-	if fm.listRows.Selected() < 0 {
-		fm.statusBar.SetText("Запись не выбрана")
+	uuid, ok := fm.selected()
+	if !ok {
 		return
 	}
-	uuid := fm.listRows.SelectedItem()
-	err := fm.cli.Download(context.Background(), uuid, fm.listFields.GetData()[uuid].FileName)
-	if err != nil {
-		fm.statusBar.SetText(err.Error())
-		return
-	}
-
-	srcFile, err := os.Open(filepath.Join(fm.cfg.StaticPath, uuid))
-	if err != nil {
-		fm.statusBar.SetText("Не удалось прочитать файл")
-		return
-	}
-	defer srcFile.Close()
-
 	destPath := fm.fileNameEdit.Text()
-
-	destFile, err := os.Create(destPath)
-	if err != nil {
-		fm.statusBar.SetText("Не удалось создать файл")
+	if destPath == "" {
+		fm.statusBar.SetText("Не указан путь")
+		return
+	}
+	if err := fm.cli.Download(context.Background(), uuid, destPath); err != nil {
+		fm.statusBar.SetText(fmt.Sprintf("Не удалось скачать файл: %s", err))
 		return
 	}
 
-	defer destFile.Close()
-
-	_, err = io.Copy(destFile, srcFile)
-	if err != nil {
-		fm.statusBar.SetText("Не удалось скопировать файл")
-		return
-	}
-
-	fm.fileNameLabel.SetText("Файл: ")
-	fm.boxFile.Remove(3)
-	fm.boxFile.Remove(2)
-	fm.boxFile.Append(fm.addFileButton)
-	fm.boxFile.Append(fm.delFileButton)
-	fm.boxFile.Append(fm.loadFileButton)
-	fm.setChainFocus(0)
+	fm.closeFileInput()
 	fm.statusBar.SetText("Файл сохранен")
 }
 
@@ -533,14 +531,14 @@ func (fm *Form) setChainFocus(name int) {
 }
 
 func (fm *Form) setChanged(_ *tui.TextEdit) {
-	if fm.change == false {
+	if !fm.change {
 		fm.change = true
 		fm.statusField.SetText("* Запись изменена. Сохраните запись или отмените изменения.")
 	}
 }
 
 func (fm *Form) upList() {
-	if fm.change {
+	if fm.change || fm.fileMode || fm.listRows.Length() == 0 {
 		return
 	}
 	if fm.listRows.Selected() > 0 {
@@ -551,7 +549,7 @@ func (fm *Form) upList() {
 }
 
 func (fm *Form) downList() {
-	if fm.change {
+	if fm.change || fm.fileMode || fm.listRows.Length() == 0 {
 		return
 	}
 	if fm.listRows.Selected() < fm.listRows.Length()-1 {

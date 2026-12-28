@@ -97,6 +97,20 @@ func (_m *MockStore) EditField(ctx context.Context, user string, uuid string, da
 	return r0, r1
 }
 
+// HasField provides a mock function with given fields: ctx, user, uuid
+func (_m *MockStore) HasField(ctx context.Context, user string, uuid string) bool {
+	ret := _m.Called(ctx, user, uuid)
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) bool); ok {
+		r0 = rf(ctx, user, uuid)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
 // ListFields provides a mock function with given fields: ctx, user
 func (_m *MockStore) ListFields(ctx context.Context, user string) (*proto.ListFielsdKeepResponse, bool) {
 	ret := _m.Called(ctx, user)

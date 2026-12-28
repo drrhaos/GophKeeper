@@ -8,20 +8,25 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"gophkeeper/internal/server/configure"
 	"gophkeeper/internal/store"
 	"gophkeeper/internal/store/mocks"
 	"gophkeeper/pkg/proto"
 
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 )
 
-var conf configure.Config
+var conf = configure.Config{SecretKey: "0123456789abcdef0123456789abcdef"}
 
 func TestGophKeeperServer_Register(t *testing.T) {
 	storeKeeper := &store.StorageContext{}
@@ -555,167 +560,140 @@ func TestGophKeeperServer_checkToken(t *testing.T) {
 	}
 }
 
-func TestGophKeeperServer_Download(t *testing.T) {
-	fileTmp := "/tmp/6666"
-	defer os.Remove(fileTmp)
-	fileTmpOut := "/tmp/66667"
-	defer os.Remove(fileTmpOut)
-	f, err := os.Create(fileTmp)
-	if err != nil {
-		t.Error(err)
-	}
-	defer f.Close()
-	for i := 0; i < 1000; i++ {
-		_, err := f.Write([]byte("test "))
-		if err != nil {
-			t.Error(err)
-		}
-	}
-
-	dirPath, nameFile := filepath.Split(fileTmp)
-
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserLogin", mock.Anything, "test", "test").Return(nil)
-	storeKeeper.SetStorage(mockStore)
-
+// newTestClient запускает сервер с хранилищем в памяти.
+func newTestClient(t *testing.T) (client proto.GophKeeperClient, workPath string) {
+	t.Helper()
+	// Каталог вложен в другой, чтобы проверять выход за его пределы.
+	workPath = filepath.Join(t.TempDir(), "data")
+	storage := &store.StorageContext{}
+	storage.SetStorage(mocks.NewMemoryStore())
 	server := grpc.NewServer()
 	proto.RegisterGophKeeperServer(server, &GophKeeperServer{
-		Storage: storeKeeper,
-		Cfg:     configure.Config{WorkPath: dirPath},
+		Storage: storage,
+		Cfg:     configure.Config{WorkPath: workPath, SecretKey: conf.SecretKey},
 	})
+	listen, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = server.Serve(listen) }()
+	t.Cleanup(server.Stop)
 
-	go func() {
-		listen, _ := net.Listen("tcp", ":50051")
-		server.Serve(listen)
-	}()
-	defer server.Stop()
+	conn, err := grpc.NewClient(listen.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return proto.NewGophKeeperClient(conn), workPath
+}
 
-	conn, err := grpc.Dial("localhost:50051", grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("failed to connect: %v", err)
-	}
-	defer conn.Close()
+func register(t *testing.T, client proto.GophKeeperClient, login string) context.Context {
+	t.Helper()
+	resp, err := client.Register(context.Background(), &proto.RegisterRequest{Login: login, Password: "test"})
+	require.NoError(t, err)
+	return metadata.AppendToOutgoingContext(context.Background(), "Authorization", resp.GetToken())
+}
 
-	client := proto.NewGophKeeperClient(conn)
-
-	resp, _ := client.Login(context.Background(), &proto.LoginRequest{
-		Login:    "test",
-		Password: "test",
-	})
-	md := metadata.New(map[string]string{"Authorization": resp.Token})
-	ctx := metadata.NewOutgoingContext(context.Background(), md)
-
-	stream, err := client.Download(ctx, &proto.FileDownRequest{Uuid: nameFile, FileName: "test"})
-	if err != nil {
-		t.Error(err)
-	}
-
-	file := NewFile()
-	var fileSize uint32
-	fileSize = 0
-	defer func() {
-		err := file.Close()
-		if err != nil {
-			t.Error(err)
-		}
-	}()
-	for {
-		req, err := stream.Recv()
-		if file.FilePath == "" {
-			errSetFile := file.SetFile(nameFile, fileTmpOut)
-			if errSetFile != nil {
-				t.Error(err)
-			}
-		}
-		if err == io.EOF {
+func upload(ctx context.Context, t *testing.T, client proto.GophKeeperClient, id string, chunks ...string) error {
+	t.Helper()
+	stream, err := client.Upload(ctx)
+	require.NoError(t, err)
+	for _, chunk := range chunks {
+		if err := stream.Send(&proto.FileUploadRequest{Uuid: id, Chunk: []byte(chunk)}); err != nil {
 			break
 		}
-		if err != nil {
-			t.Error(err)
-		}
-		chunk := req.GetChunk()
-		fileSize += uint32(len(chunk))
-		if err := file.Write(chunk); err != nil {
-			t.Error(err)
-		}
 	}
-	_, err = os.Stat(fileTmpOut)
-	if err != nil {
-		t.Error(err)
+	_, err = stream.CloseAndRecv()
+	return err
+}
+
+func download(ctx context.Context, t *testing.T, client proto.GophKeeperClient, id string) (string, error) {
+	t.Helper()
+	stream, err := client.Download(ctx, &proto.FileDownRequest{Uuid: id})
+	require.NoError(t, err)
+	var data []byte
+	for {
+		resp, err := stream.Recv()
+		if err == io.EOF {
+			return string(data), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		data = append(data, resp.GetChunk()...)
 	}
 }
 
-func TestGophKeeperServer_Upload(t *testing.T) {
-	fileTmp := "/tmp/6666"
-	defer os.Remove(fileTmp)
-	f, err := os.Create(fileTmp)
-	if err != nil {
-		t.Error(err)
-	}
-	defer f.Close()
+func TestGophKeeperServer_Files(t *testing.T) {
+	client, workPath := newTestClient(t)
+	owner, other := register(t, client, "owner"), register(t, client, "other")
+	field, err := client.AddField(owner, &proto.AddFieldKeepRequest{Data: &proto.FieldKeep{FileName: "f"}})
+	require.NoError(t, err)
+	id := field.GetUuid()
 
-	dirPath, nameFile := filepath.Split(fileTmp)
+	_, err = download(owner, t, client, id)
+	assert.ErrorContains(t, err, ErrFileNotFound.Error())
 
-	storeKeeper := &store.StorageContext{}
-	mockStore := new(mocks.MockStore)
-	mockStore.On("UserLogin", mock.Anything, "test", "test").Return(nil)
-	storeKeeper.SetStorage(mockStore)
+	chunk := strings.Repeat("a", 1500)
+	require.NoError(t, upload(owner, t, client, id, chunk, "end"))
+	got, err := download(owner, t, client, id)
+	require.NoError(t, err)
+	assert.Equal(t, chunk+"end", got)
 
-	server := grpc.NewServer()
-	proto.RegisterGophKeeperServer(server, &GophKeeperServer{
-		Storage: storeKeeper,
-		Cfg:     configure.Config{WorkPath: dirPath},
-	})
+	_, err = download(other, t, client, id)
+	assert.Error(t, err)
+	assert.Error(t, upload(other, t, client, id, "hacked"))
+	assert.Error(t, upload(owner, t, client, id), "загрузка без сообщений")
 
-	go func() {
-		listen, _ := net.Listen("tcp", ":50051")
-		err := server.Serve(listen)
-		if err != nil {
-			t.Error(err)
-		}
-	}()
-	defer server.Stop()
-
-	conn, err := grpc.Dial("localhost:50051", grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("failed to connect: %v", err)
-	}
-	defer conn.Close()
-
-	client := proto.NewGophKeeperClient(conn)
-
-	fileData := []byte("test test test")
-
-	resp, _ := client.Login(context.Background(), &proto.LoginRequest{
-		Login:    "test",
-		Password: "test",
-	})
-	md := metadata.New(map[string]string{"Authorization": resp.Token})
-	ctx := metadata.NewOutgoingContext(context.Background(), md)
-
+	// Прерванная загрузка не меняет сохраненный файл.
+	ctx, cancel := context.WithCancel(owner)
 	stream, err := client.Upload(ctx)
-	if err != nil {
-		t.Errorf("UploadFile failed: %v", err)
-	}
-	chunkSize := 10
-	for i := 0; i < len(fileData); i += chunkSize {
-		end := i + chunkSize
-		if end > len(fileData) {
-			end = len(fileData)
-		}
-		chunk := fileData[i:end]
-		err = stream.Send(&proto.FileUploadRequest{FileName: filepath.Base(nameFile), Chunk: chunk})
-		if err != nil {
-			t.Errorf("Send failed: %v", err)
-		}
-	}
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&proto.FileUploadRequest{Uuid: id, Chunk: []byte("partial")}))
+	cancel()
+	assert.Eventually(t, func() bool {
+		entries, err := os.ReadDir(workPath)
+		return err == nil && len(entries) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	got, err = download(owner, t, client, id)
+	require.NoError(t, err)
+	assert.Equal(t, chunk+"end", got)
 
-	respUp, err := stream.CloseAndRecv()
-	if err != nil {
-		t.Errorf("CloseAndRecv failed: %v", err)
+	_, err = client.DelField(owner, &proto.DeleteFieldKeepRequest{Uuid: id})
+	require.NoError(t, err)
+	assert.NoFileExists(t, filepath.Join(workPath, id))
+}
+
+func TestGophKeeperServer_PathTraversal(t *testing.T) {
+	client, workPath := newTestClient(t)
+	ctx := register(t, client, "user")
+	secret := filepath.Join(filepath.Dir(workPath), "secret")
+	require.NoError(t, os.WriteFile(secret, []byte("secret"), 0o600))
+
+	for _, id := range []string{"../secret", secret, "", ".", "{" + strings.Repeat("0", 36) + "}"} {
+		_, err := download(ctx, t, client, id)
+		assert.Error(t, err, id)
+		assert.Error(t, upload(ctx, t, client, id, "hacked"), id)
 	}
-	if respUp.FileName != nameFile {
-		t.Errorf("CloseAndRecv failed: %s != %s", respUp.FileName, nameFile)
+	got, err := os.ReadFile(secret)
+	require.NoError(t, err)
+	assert.Equal(t, "secret", string(got))
+	assert.False(t, isFileID("../secret"))
+}
+
+func TestGophKeeperServer_checkToken_Rejects(t *testing.T) {
+	ms := &GophKeeperServer{Cfg: conf}
+	sign := func(method jwt.SigningMethod, key any, claims jwt.Claims) string {
+		token, err := jwt.NewWithClaims(method, claims).SignedString(key)
+		require.NoError(t, err)
+		return token
+	}
+	valid := jwt.MapClaims{"Username": "victim", "exp": time.Now().Add(time.Hour).Unix()}
+	for name, token := range map[string]string{
+		"пустой ключ":     sign(jwt.SigningMethodHS256, []byte(""), valid),
+		"без подписи":     sign(jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, valid),
+		"без срока":       sign(jwt.SigningMethodHS256, []byte(conf.SecretKey), jwt.MapClaims{"Username": "victim"}),
+		"просрочен":       sign(jwt.SigningMethodHS256, []byte(conf.SecretKey), jwt.MapClaims{"Username": "victim", "exp": 1}),
+		"токен не указан": "",
+	} {
+		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("Authorization", token))
+		_, err := ms.checkToken(ctx)
+		assert.ErrorIs(t, err, ErrNotValidToken, name)
 	}
 }
